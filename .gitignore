@@ -1,0 +1,8 @@
+build/
+bin/
+*.o
+*.log
+*.out
+.DS_Store
+.idea/
+cmake-build-*/
