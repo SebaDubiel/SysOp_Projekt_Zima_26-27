@@ -36,4 +36,26 @@ void metro_config_defaults(SimConfig *cfg);
  */
 const char *metro_dir_str(MetroDirection dir);
 
+/**
+ * Bezpiecznie parsuje liczbę całkowitą z napisu (strtol + sprawdzanie zakresu
+ * i przepełnienia). Zwraca 0 przy sukcesie lub -1 przy błędzie.
+ */
+int metro_parse_int(const char *str, int min_val, int max_val, int *out);
+
+/**
+ * Waliduje wszystkie parametry symulacji (zwraca 0 gdy OK, -1 przy błędzie).
+ * W razie nieprawidłowych danych wypisuje komunikat diagnostyczny na stderr.
+ */
+int metro_validate_config(const SimConfig *cfg);
+
+/**
+ * Wypisuje aktualne parametry symulacji w czytelnej formie.
+ */
+void metro_print_config(const SimConfig *cfg);
+
+/**
+ * Wypisuje instrukcję użycia programu głównego metro.
+ */
+void metro_print_usage(const char *prog_name);
+
 #endif /* COMMON_H */
