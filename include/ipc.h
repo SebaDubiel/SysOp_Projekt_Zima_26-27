@@ -69,4 +69,44 @@ int ipc_sem_wait_intr(int sem_id, unsigned short sem_num);
 /** Podnosi semafor zdarzeniowy bez SEM_UNDO (ponawia po EINTR). */
 int ipc_sem_post(int sem_id, unsigned short sem_num);
 
+/**
+ * Tworzy nową kolejkę komunikatów (IPC_CREAT | IPC_EXCL | 0600) dla proj_id.
+ * Zapisuje ID pod *out_id. Zwraca 0 lub -1 przy błędzie.
+ */
+int ipc_msg_create(int proj_id, int *out_id);
+
+/** Dołącza istniejącą kolejkę komunikatów dla proj_id. */
+int ipc_msg_attach_existing(int proj_id, int *out_id);
+
+/** Usuwa kolejkę komunikatów i ustawia *msg_id = -1. */
+void ipc_msg_destroy(int *msg_id);
+
+/**
+ * Wysyła komunikat do kolejki. Jeśli retry_eintr != 0, ponawia po EINTR.
+ * payload_size = rozmiar struktury bez początkowego pola long mtype.
+ */
+int ipc_msg_send(int msg_id, const void *msg, size_t payload_size,
+                 int msg_flags, int retry_eintr);
+
+/**
+ * Odbiera komunikat z kolejki. Zwraca liczbę bajtów danych lub -1 (zachowuje errno).
+ */
+ssize_t ipc_msg_recv(int msg_id, void *msg, size_t payload_size,
+                     long msg_type, int msg_flags, int retry_eintr);
+
+/**
+ * Proces nadrzędny (metro): tworzy SHM, semafory i obie kolejki komunikatów.
+ * W razie częściowego błędu sprząta już utworzone zasoby i zwraca -1.
+ */
+int ipc_init_all(MetroIpc *ipc, const SimConfig *cfg);
+
+/** Proces potomny: dołącza wszystkie istniejące zasoby IPC. */
+int ipc_attach_all(MetroIpc *ipc);
+
+/** Proces potomny: odłącza pamięć dzieloną bez usuwania zasobów systemowych. */
+void ipc_detach_all(MetroIpc *ipc);
+
+/** Proces nadrzędny: odłącza SHM i usuwa wszystkie zasoby IPC z jądra. */
+void ipc_destroy_all(MetroIpc *ipc);
+
 #endif /* IPC_H */

@@ -237,3 +237,145 @@ int ipc_sem_wait_intr(int sem_id, unsigned short sem_num) {
 int ipc_sem_post(int sem_id, unsigned short sem_num) {
     return ipc_sem_op(sem_id, sem_num, 1, 0, 1);
 }
+
+int ipc_msg_create(int proj_id, int *out_id) {
+    if (out_id == NULL) {
+        metro_error_msg("ipc_msg_create: przekazano NULL.");
+        return -1;
+    }
+
+    key_t key = metro_make_key(proj_id);
+    errno = 0;
+    int id = msgget(key, IPC_CREAT | IPC_EXCL | METRO_IPC_PERMS);
+    if (id == -1) {
+        if (errno == EEXIST) {
+            metro_error_msg("Kolejka komunikatów (proj='%c') już istnieje (ipcs -q / ipcrm -q).",
+                            (char)proj_id);
+        } else {
+            metro_warn("msgget(create)");
+        }
+        return -1;
+    }
+
+    *out_id = id;
+    return 0;
+}
+
+int ipc_msg_attach_existing(int proj_id, int *out_id) {
+    if (out_id == NULL) {
+        metro_error_msg("ipc_msg_attach_existing: przekazano NULL.");
+        return -1;
+    }
+
+    key_t key = metro_make_key(proj_id);
+    errno = 0;
+    int id = msgget(key, METRO_IPC_PERMS);
+    if (id == -1) {
+        metro_warn("msgget(attach)");
+        return -1;
+    }
+
+    *out_id = id;
+    return 0;
+}
+
+void ipc_msg_destroy(int *msg_id) {
+    if (msg_id == NULL || *msg_id == -1) {
+        return;
+    }
+    errno = 0;
+    if (msgctl(*msg_id, IPC_RMID, NULL) == -1 &&
+        errno != EIDRM && errno != EINVAL) {
+        metro_warn("msgctl(IPC_RMID)");
+    }
+    *msg_id = -1;
+}
+
+int ipc_msg_send(int msg_id, const void *msg, size_t payload_size,
+                 int msg_flags, int retry_eintr) {
+    while (1) {
+        errno = 0;
+        if (msgsnd(msg_id, msg, payload_size, msg_flags) == 0) {
+            return 0;
+        }
+        if (errno == EINTR && retry_eintr) {
+            continue;
+        }
+        return -1;
+    }
+}
+
+ssize_t ipc_msg_recv(int msg_id, void *msg, size_t payload_size,
+                     long msg_type, int msg_flags, int retry_eintr) {
+    while (1) {
+        errno = 0;
+        ssize_t n = msgrcv(msg_id, msg, payload_size, msg_type, msg_flags);
+        if (n >= 0) {
+            return n;
+        }
+        if (errno == EINTR && retry_eintr) {
+            continue;
+        }
+        return -1;
+    }
+}
+
+int ipc_init_all(MetroIpc *ipc, const SimConfig *cfg) {
+    if (ipc == NULL || cfg == NULL) {
+        metro_error_msg("ipc_init_all: przekazano NULL.");
+        return -1;
+    }
+
+    ipc_reset(ipc);
+
+    if (ipc_shm_create(ipc) == -1 ||
+        ipc_sem_create(ipc, cfg->max_concurrent_proc) == -1 ||
+        ipc_msg_create(METRO_PROJ_MSG_TICKET, &ipc->msg_ticket_id) == -1 ||
+        ipc_msg_create(METRO_PROJ_MSG_BOARD, &ipc->msg_board_id) == -1) {
+        ipc_destroy_all(ipc);
+        return -1;
+    }
+
+    ipc->shm->cfg = *cfg;
+    return 0;
+}
+
+int ipc_attach_all(MetroIpc *ipc) {
+    if (ipc == NULL) {
+        metro_error_msg("ipc_attach_all: przekazano NULL.");
+        return -1;
+    }
+
+    ipc_reset(ipc);
+
+    if (ipc_shm_attach_existing(ipc) == -1 ||
+        ipc_sem_attach_existing(ipc) == -1 ||
+        ipc_msg_attach_existing(METRO_PROJ_MSG_TICKET, &ipc->msg_ticket_id) == -1 ||
+        ipc_msg_attach_existing(METRO_PROJ_MSG_BOARD, &ipc->msg_board_id) == -1) {
+        ipc_detach_all(ipc);
+        return -1;
+    }
+
+    return 0;
+}
+
+void ipc_detach_all(MetroIpc *ipc) {
+    if (ipc == NULL) {
+        return;
+    }
+    ipc_shm_detach(ipc);
+    ipc->shm_id = -1;
+    ipc->sem_id = -1;
+    ipc->msg_ticket_id = -1;
+    ipc->msg_board_id = -1;
+}
+
+void ipc_destroy_all(MetroIpc *ipc) {
+    if (ipc == NULL) {
+        return;
+    }
+    ipc_shm_destroy(ipc);
+    ipc_sem_destroy(ipc);
+    ipc_msg_destroy(&ipc->msg_ticket_id);
+    ipc_msg_destroy(&ipc->msg_board_id);
+}
