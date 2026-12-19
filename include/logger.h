@@ -59,4 +59,17 @@ void logger_close(MetroLogger *log);
 int logger_log(MetroLogger *log, LogLevel level, const char *fmt, ...)
     METRO_PRINTF_FMT(3, 4);
 
+/** Włącza (enable != 0) lub wyłącza (0) kolorowanie wpisów na stdout. */
+void logger_set_color(MetroLogger *log, int enable);
+
+/** Zapisuje nagłówek raportu symulacji oraz przyjęte parametry konfiguracji. */
+void logger_write_header(MetroLogger *log, const SimConfig *cfg);
+
+/**
+ * Zapisuje podsumowanie końcowe symulacji ze statystyk StationShm.
+ * Wywoływać pod SEM_SHM_MUTEX (kolejność blokad: SEM_SHM_MUTEX -> SEM_LOG_MUTEX)
+ * lub po zakończeniu wszystkich procesów potomnych.
+ */
+void logger_write_summary(MetroLogger *log, const StationShm *shm);
+
 #endif /* LOGGER_H */

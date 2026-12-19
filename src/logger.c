@@ -67,6 +67,18 @@ static const char *level_name(LogLevel level) {
     }
 }
 
+static const char *level_color(LogLevel level) {
+    switch (level) {
+    case LOG_INFO:   return "\033[32m"; /* zielony */
+    case LOG_EVENT:  return "\033[36m"; /* cyjan */
+    case LOG_VIP:    return "\033[35m"; /* magenta */
+    case LOG_SIGNAL: return "\033[33m"; /* żółty */
+    case LOG_WARN:   return "\033[93m"; /* jasnożółty */
+    case LOG_ERROR:  return "\033[31m"; /* czerwony */
+    default:         return "\033[0m";
+    }
+}
+
 static int logger_open_internal(MetroLogger *log, int sem_id, const char *role,
                                 const char *path, int truncate, int echo_stdout) {
     if (log == NULL || role == NULL) {
@@ -103,7 +115,7 @@ static int logger_open_internal(MetroLogger *log, int sem_id, const char *role,
     log->fd = fd;
     log->sem_id = sem_id;
     log->echo_stdout = echo_stdout ? 1 : 0;
-    log->use_color = 0;
+    log->use_color = (log->echo_stdout && isatty(STDOUT_FILENO)) ? 1 : 0;
     snprintf(log->role, sizeof(log->role), "%s", role);
     return 0;
 }
@@ -199,10 +211,22 @@ int logger_log(MetroLogger *log, LogLevel level, const char *fmt, ...) {
     }
 
     if (log->echo_stdout) {
-        if (write_all(STDOUT_FILENO, plain, plain_len) == -1 && errno != EPIPE) {
-            metro_warn("write(stdout)");
+        if (log->use_color) {
+            const char *col = level_color(level);
+            const char *rst = "\033[0m\n";
+            if ((write_all(STDOUT_FILENO, col, strlen(col)) == -1 ||
+                 write_all(STDOUT_FILENO, plain, body_len) == -1 ||
+                 write_all(STDOUT_FILENO, rst, strlen(rst)) == -1) &&
+                errno != EPIPE) {
+                metro_warn("write(stdout color)");
+                }
+        } else {
+            if (write_all(STDOUT_FILENO, plain, plain_len) == -1 && errno != EPIPE) {
+                metro_warn("write(stdout)");
+            }
         }
     }
+
 
     if (locked) {
         if (ipc_sem_unlock(log->sem_id, SEM_LOG_MUTEX) == -1 &&
@@ -212,4 +236,57 @@ int logger_log(MetroLogger *log, LogLevel level, const char *fmt, ...) {
     }
 
     return rc;
+}
+
+void logger_set_color(MetroLogger *log, int enable) {
+    if (log == NULL) {
+        return;
+    }
+    log->use_color = enable ? 1 : 0;
+}
+
+void logger_write_header(MetroLogger *log, const SimConfig *cfg) {
+    if (log == NULL || log->fd < 0 || cfg == NULL) {
+        return;
+    }
+    logger_log(log, LOG_INFO, "=== START RAPORTU SYMULACJI METRO (Temat 11) ===");
+    logger_log(log, LOG_INFO,
+               "Parametry: N=%d pociagow, P=%d pasazerow, R=%d rowerow, T=%d s",
+               cfg->num_trains, cfg->train_capacity_p,
+               cfg->bike_capacity_r, cfg->depart_interval_sec);
+    logger_log(log, LOG_INFO,
+               "Czas kursu: A=[%d..%d] s, B=[%d..%d] s",
+               cfg->trip_a_min_sec, cfg->trip_a_max_sec,
+               cfg->trip_b_min_sec, cfg->trip_b_max_sec);
+    logger_log(log, LOG_INFO,
+               "Pasazerowie: lacznie=%d, maks_jednoczesnie=%d, naplyw=[%d..%d] ms",
+               cfg->total_passengers, cfg->max_concurrent_proc,
+               cfg->spawn_min_ms, cfg->spawn_max_ms);
+    logger_log(log, LOG_INFO,
+               "Udzialy: rowery=%d%%, dzieci(<8)=%d%%, VIP=%.1f%%",
+               cfg->bike_percent, cfg->child_percent, cfg->vip_permille / 10.0);
+}
+
+void logger_write_summary(MetroLogger *log, const StationShm *shm) {
+    if (log == NULL || log->fd < 0 || shm == NULL) {
+        return;
+    }
+    logger_log(log, LOG_INFO, "=== PODSUMOWANIE SYMULACJI METRO ===");
+    logger_log(log, LOG_INFO,
+               "Wygenerowano=%d, zarejestrowano=%d, wsiadlo=%d, przewieziono=%d, odrzucono=%d",
+               shm->passengers_spawned, shm->passengers_registered,
+               shm->passengers_boarded, shm->passengers_delivered,
+               shm->passengers_rejected);
+
+    int trains = shm->cfg.num_trains;
+    if (trains > METRO_MAX_TRAINS) {
+        trains = METRO_MAX_TRAINS;
+    }
+    for (int i = 0; i < trains; i++) {
+        logger_log(log, LOG_INFO, "Pociag #%d: kursy=%d, przewieziono=%d",
+                   shm->trains[i].id,
+                   shm->trains[i].trips_completed,
+                   shm->trains[i].total_carried);
+    }
+    logger_log(log, LOG_INFO, "=== KONIEC RAPORTU ===");
 }
