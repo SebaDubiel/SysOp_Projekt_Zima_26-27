@@ -9,6 +9,11 @@
 #include <errno.h>
 #include <string.h>
 #include <sys/msg.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 const char *ticket_reason_str(int reason) {
     switch (reason) {
@@ -154,4 +159,151 @@ int ticket_request_from_kasa(int msg_id, int sem_id, StationShm *shm,
         return -1;
     }
     return 0;
+}
+
+static int reg_ensure_parent_dir(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL || slash == path) {
+        return 0;
+    }
+
+    size_t dir_len = (size_t)(slash - path);
+    if (dir_len >= 256) {
+        metro_error_msg("Zbyt długa ścieżka katalogu rejestru kasy.");
+        return -1;
+    }
+
+    char dir[256];
+    memcpy(dir, path, dir_len);
+    dir[dir_len] = '\0';
+
+    errno = 0;
+    if (mkdir(dir, 0700) == -1 && errno != EEXIST) {
+        metro_warn("mkdir(registry dir)");
+        return -1;
+    }
+    return 0;
+}
+
+static int reg_write_all(int fd, const char *buf, size_t len) {
+    size_t total = 0;
+    while (total < len) {
+        errno = 0;
+        ssize_t n = write(fd, buf + total, len - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        total += (size_t)n;
+    }
+    return 0;
+}
+
+void ticket_registry_reset(TicketRegistry *reg) {
+    if (reg == NULL) {
+        return;
+    }
+    reg->fd = -1;
+}
+
+int ticket_registry_init(TicketRegistry *reg, const char *path) {
+    if (reg == NULL) {
+        metro_error_msg("ticket_registry_init: przekazano NULL.");
+        return -1;
+    }
+
+    ticket_registry_reset(reg);
+    const char *target = (path != NULL && path[0] != '\0') ? path : METRO_REGISTRY_FILE;
+    if (reg_ensure_parent_dir(target) == -1) {
+        return -1;
+    }
+
+    errno = 0;
+    int fd = open(target, O_WRONLY | O_CREAT | O_TRUNC, METRO_IPC_PERMS);
+    if (fd == -1) {
+        metro_warn("open(kasa registry)");
+        return -1;
+    }
+
+    errno = 0;
+    if (fchmod(fd, METRO_IPC_PERMS) == -1) {
+        metro_warn("fchmod(kasa registry)");
+        close(fd);
+        return -1;
+    }
+
+    const char *header =
+        "# Rejestr kasy metra (Temat 11)\n"
+        "# czas;status;typ;oplata;pid;kierunek;wiek;opiekun;miejsca;rower;bilet_id;powod\n";
+    if (reg_write_all(fd, header, strlen(header)) == -1) {
+        metro_warn("write(kasa registry header)");
+        close(fd);
+        return -1;
+    }
+
+    reg->fd = fd;
+    return 0;
+}
+
+int ticket_registry_record(TicketRegistry *reg, const TicketReqMsg *req,
+                           const TicketRespMsg *resp) {
+    if (reg == NULL || reg->fd < 0 || req == NULL || resp == NULL) {
+        return -1;
+    }
+
+    struct timespec ts;
+    errno = 0;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == -1) {
+        ts.tv_sec = 0;
+        ts.tv_nsec = 0;
+    }
+    struct tm tm_buf;
+    if (localtime_r(&ts.tv_sec, &tm_buf) == NULL) {
+        memset(&tm_buf, 0, sizeof(tm_buf));
+    }
+
+    int is_vip = (req->mtype == MSG_TICKET_REQ_VIP || req->is_vip != 0);
+    const char *status = resp->approved ? "ZAREJESTROWANO" : "ODMOWA";
+    const char *type_str = is_vip ? "VIP" : "STANDARD";
+    const char *pay_str = resp->approved ? (is_vip ? "0PLN_WCZESNIEJ" : "OPLACONO") : "-";
+    const char *dir_str = (req->direction == DIR_A || req->direction == DIR_B)
+                          ? metro_dir_str(req->direction) : "?";
+
+    char line[256];
+    int n = snprintf(line, sizeof(line),
+                     "%02d:%02d:%02d.%03ld;%s;%s;%s;%ld;%s;%d;%d;%d;%d;%d;%s\n",
+                     tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec,
+                     ts.tv_nsec / 1000000L,
+                     status, type_str, pay_str,
+                     (long)req->passenger_pid, dir_str,
+                     req->age, req->has_guardian,
+                     req->seats_needed, req->has_bike,
+                     resp->ticket_id, ticket_reason_str(resp->reason));
+    if (n < 0) {
+        return -1;
+    }
+
+    size_t len = ((size_t)n < sizeof(line)) ? (size_t)n : (sizeof(line) - 1);
+    line[sizeof(line) - 2] = (len == sizeof(line) - 1) ? '\n' : line[sizeof(line) - 2];
+
+    if (reg_write_all(reg->fd, line, len) == -1) {
+        metro_warn("write(kasa registry)");
+        return -1;
+    }
+    return 0;
+}
+
+void ticket_registry_close(TicketRegistry *reg) {
+    if (reg == NULL) {
+        return;
+    }
+    if (reg->fd != -1) {
+        errno = 0;
+        if (close(reg->fd) == -1) {
+            metro_warn("close(kasa registry)");
+        }
+    }
+    ticket_registry_reset(reg);
 }

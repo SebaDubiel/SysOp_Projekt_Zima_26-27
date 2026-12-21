@@ -37,4 +37,25 @@ int ticket_send_response(int msg_id, pid_t passenger_pid,
 int ticket_request_from_kasa(int msg_id, int sem_id, StationShm *shm,
                              const TicketReqMsg *req, TicketRespMsg *resp);
 
+/** Uchwyt rejestru osób obsługiwanych przez kasę (logs/kasa_rejestr.log). */
+typedef struct {
+    int fd; /**< Deskryptor pliku rejestru (-1 gdy zamknięty) */
+} TicketRegistry;
+
+/** Zeruje uchwyt rejestru. */
+void ticket_registry_reset(TicketRegistry *reg);
+
+/**
+ * Otwiera/czyści plik rejestru z minimalnymi prawami 0600 (tworzy katalog
+ * nadrzędny 0700 jeśli brak). Zwraca 0 lub -1 przy błędzie.
+ */
+int ticket_registry_init(TicketRegistry *reg, const char *path);
+
+/** Dopisuje wpis o pasażerze (PID, kierunek, wiek, VIP/STD, status, bilet). */
+int ticket_registry_record(TicketRegistry *reg, const TicketReqMsg *req,
+                           const TicketRespMsg *resp);
+
+/** Zamyka deskryptor pliku rejestru. */
+void ticket_registry_close(TicketRegistry *reg);
+
 #endif /* TICKET_H */
