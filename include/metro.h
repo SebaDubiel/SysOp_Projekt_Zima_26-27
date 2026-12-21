@@ -27,6 +27,9 @@
 /** Domyślna ścieżka pliku z raportem/logami symulacji. */
 #define METRO_LOG_FILE          "logs/metro.log"
 
+/** Ścieżka pliku rejestru pasażerów prowadzonego przez kasę. */
+#define METRO_REGISTRY_FILE     "logs/kasa_rejestr.log"
+
 /* =========================================================================
  * Limity bezpieczeństwa i stałe domenowe (Temat 11 — Metro)
  * ========================================================================= */
@@ -186,6 +189,14 @@ typedef struct {
  * Struktury komunikatów kolejek System V
  * ========================================================================= */
 
+/** Kody wyniku obsługi żądania w kasie (pole TicketRespMsg.reason). */
+enum MetroTicketReason {
+    TICKET_OK = 0,              /**< Bilet wydany lub VIP zarejestrowany */
+    TICKET_ERR_CLOSED = 1,      /**< Stacja zamknięta (po SIGUSR2) */
+    TICKET_ERR_NO_GUARDIAN = 2, /**< Dziecko poniżej 8 lat bez opiekuna */
+    TICKET_ERR_INVALID = 3      /**< Niepoprawne dane w żądaniu */
+};
+
 /** Żądanie biletu lub rejestracji wysyłane z pasażera do kasy. */
 typedef struct {
     long mtype;                 /**< MSG_TICKET_REQ lub MSG_TICKET_REQ_VIP */
@@ -203,7 +214,7 @@ typedef struct {
     long mtype;
     int approved;               /**< 1 = OK, 0 = odmowa */
     int ticket_id;              /**< Unikalny numer biletu (> 0) */
-    int reason;                 /**< 0=OK, 1=zamknięta, 2=dziecko bez opieki */
+    int reason;                 /**< 0..3 wg MetroTicketReason */
 } TicketRespMsg;
 
 /** Prośba o wejście do pociągu kierowana do maszynisty. */
