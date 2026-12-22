@@ -1,0 +1,297 @@
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+
+#include "boarding.h"
+#include "ipc.h"
+
+#include <errno.h>
+#include <stddef.h>
+#include <time.h>
+
+static int update_wait_counters(int sem_id, StationShm *shm,
+                                const BoardReqMsg *req, int delta) {
+    if (ipc_sem_lock(sem_id, SEM_SHM_MUTEX) == -1) {
+        return -1;
+    }
+
+    int idx = req->entrance_idx;
+    if (idx >= 0 && idx < METRO_NUM_ENTRANCES) {
+        shm->entrance_queue[idx] += delta;
+        if (shm->entrance_queue[idx] < 0) {
+            shm->entrance_queue[idx] = 0;
+        }
+    }
+
+    if (req->direction == DIR_A) {
+        shm->waiting_platform_a += delta;
+        if (shm->waiting_platform_a < 0) {
+            shm->waiting_platform_a = 0;
+        }
+        if (req->has_bike) {
+            shm->waiting_bikes_a += delta;
+            if (shm->waiting_bikes_a < 0) {
+                shm->waiting_bikes_a = 0;
+            }
+        }
+    } else if (req->direction == DIR_B) {
+        shm->waiting_platform_b += delta;
+        if (shm->waiting_platform_b < 0) {
+            shm->waiting_platform_b = 0;
+        }
+        if (req->has_bike) {
+            shm->waiting_bikes_b += delta;
+            if (shm->waiting_bikes_b < 0) {
+                shm->waiting_bikes_b = 0;
+            }
+        }
+    }
+
+    if (req->is_vip) {
+        shm->vip_waiting_train += delta;
+        if (shm->vip_waiting_train < 0) {
+            shm->vip_waiting_train = 0;
+        }
+    }
+
+    if (ipc_sem_unlock(sem_id, SEM_SHM_MUTEX) == -1) {
+        return -1;
+    }
+    return 0;
+}
+
+const char *boarding_reason_str(int reason) {
+    switch (reason) {
+        case BOARD_OK:
+            return "OK";
+        case BOARD_ERR_NO_TICKET:
+            return "BRAK_BILETU";
+        case BOARD_ERR_WRONG_DIR:
+            return "ZLY_KIERUNEK";
+        case BOARD_ERR_NO_SPACE:
+            return "BRAK_MIEJSC";
+        case BOARD_ERR_CLOSED:
+            return "STACJA_ZAMKNIETA";
+        case BOARD_ERR_DEPARTING:
+            return "ODJAZD_SKLADU";
+        case BOARD_ERR_INVALID:
+            return "BLEDNE_ZADANIE";
+        default:
+            return "NIEZNANY";
+    }
+}
+
+int boarding_entrance_sem_index(int entrance_idx) {
+    switch (entrance_idx) {
+        case METRO_ENTRANCE_BAG_1:
+            return SEM_ENTRANCE_0;
+        case METRO_ENTRANCE_BAG_2:
+            return SEM_ENTRANCE_1;
+        case METRO_ENTRANCE_BIKE:
+            return SEM_ENTRANCE_2;
+        default:
+            return -1;
+    }
+}
+
+int boarding_validate_request(const BoardReqMsg *req) {
+    if (req == NULL) {
+        return -1;
+    }
+    if (req->passenger_pid <= 0) {
+        return -1;
+    }
+    if (req->direction != DIR_A && req->direction != DIR_B) {
+        return -1;
+    }
+    if (req->seats_needed != 1 && req->seats_needed != 2) {
+        return -1;
+    }
+    if (req->has_bike != 0 && req->has_bike != 1) {
+        return -1;
+    }
+    if (req->is_vip != 0 && req->is_vip != 1) {
+        return -1;
+    }
+    if (req->entrance_idx < 0 || req->entrance_idx >= METRO_NUM_ENTRANCES) {
+        return -1;
+    }
+    /* Rower wyłącznie przez wejście nr 3, bagaż podręczny przez 1 lub 2. */
+    if (req->has_bike == 1 && req->entrance_idx != METRO_ENTRANCE_BIKE) {
+        return -1;
+    }
+    if (req->has_bike == 0 && req->entrance_idx == METRO_ENTRANCE_BIKE) {
+        return -1;
+    }
+    return 0;
+}
+
+int boarding_recv_request_vip_first(int msg_id, BoardReqMsg *req) {
+    if (msg_id < 0 || req == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    /* 1. Nieblokujące sprawdzenie kolejki VIP (mtype = MSG_BOARD_REQ_VIP). */
+    ssize_t n = ipc_msg_recv(msg_id, req, BOARD_REQ_SIZE,
+                             MSG_BOARD_REQ_VIP, IPC_NOWAIT, 0);
+    if (n >= 0) {
+        return 0;
+    }
+    if (errno != ENOMSG) {
+        return -1;
+    }
+
+    /* 2. Brak VIP -> blokujące oczekiwanie na mtype <= 4 (STD=3 lub VIP=4). */
+    n = ipc_msg_recv(msg_id, req, BOARD_REQ_SIZE,
+                     -MSG_BOARD_REQ_VIP, 0, 0);
+    return (n >= 0) ? 0 : -1;
+}
+
+int boarding_send_response(int msg_id, pid_t passenger_pid,
+                           const BoardRespMsg *resp) {
+    if (msg_id < 0 || passenger_pid <= 0 || resp == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    BoardRespMsg out = *resp;
+    out.mtype = METRO_MSG_RESP_OFFSET + (long)passenger_pid;
+    return ipc_msg_send(msg_id, &out, BOARD_RESP_SIZE, 0, 1);
+}
+
+int boarding_choose_entrance(int sem_id, StationShm *shm, int has_bike,
+                             int *out_entrance_idx) {
+    if (sem_id < 0 || shm == NULL || out_entrance_idx == NULL ||
+        (has_bike != 0 && has_bike != 1)) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    if (has_bike == 1) {
+        *out_entrance_idx = METRO_ENTRANCE_BIKE;
+        return 0;
+    }
+
+    if (ipc_sem_lock(sem_id, SEM_SHM_MUTEX) == -1) {
+        return -1;
+    }
+
+    int load_0 = shm->entrance_queue[METRO_ENTRANCE_BAG_1] +
+                 shm->entrances_busy[METRO_ENTRANCE_BAG_1];
+    int load_1 = shm->entrance_queue[METRO_ENTRANCE_BAG_2] +
+                 shm->entrances_busy[METRO_ENTRANCE_BAG_2];
+    *out_entrance_idx = (load_1 < load_0) ? METRO_ENTRANCE_BAG_2
+                                          : METRO_ENTRANCE_BAG_1;
+
+    if (ipc_sem_unlock(sem_id, SEM_SHM_MUTEX) == -1) {
+        return -1;
+    }
+    return 0;
+}
+
+int boarding_request_train(int msg_id, int sem_id, StationShm *shm,
+                           const BoardReqMsg *req, BoardRespMsg *resp) {
+    if (msg_id < 0 || sem_id < 0 || shm == NULL || req == NULL || resp == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (boarding_validate_request(req) == -1) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    BoardReqMsg out = *req;
+    out.mtype = req->is_vip ? MSG_BOARD_REQ_VIP : MSG_BOARD_REQ;
+
+    if (update_wait_counters(sem_id, shm, &out, 1) == -1) {
+        return -1;
+    }
+
+    if (ipc_msg_send(msg_id, &out, BOARD_REQ_SIZE, 0, 1) == -1) {
+        int saved_errno = errno;
+        (void)update_wait_counters(sem_id, shm, &out, -1);
+        errno = saved_errno;
+        return -1;
+    }
+
+    ssize_t n = ipc_msg_recv(msg_id, resp, BOARD_RESP_SIZE,
+                             METRO_MSG_RESP_OFFSET + (long)out.passenger_pid,
+                             0, 0);
+    int saved_errno = errno;
+    (void)update_wait_counters(sem_id, shm, &out, -1);
+
+    if (n < 0) {
+        errno = saved_errno;
+        return -1;
+    }
+    return 0;
+}
+
+int boarding_cross_entrance(int sem_id, StationShm *shm, int entrance_idx,
+                            int cross_ms) {
+    int sem_idx = boarding_entrance_sem_index(entrance_idx);
+    if (sem_id < 0 || shm == NULL || sem_idx < 0 || cross_ms < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    if (ipc_sem_lock(sem_id, (unsigned short)sem_idx) == -1) {
+        return -1;
+    }
+
+    if (cross_ms > 0) {
+        struct timespec req;
+        struct timespec rem;
+        req.tv_sec = cross_ms / 1000;
+        req.tv_nsec = (long)(cross_ms % 1000) * 1000000L;
+        while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
+            req = rem;
+        }
+    }
+
+    int rc = 0;
+    int saved_errno = 0;
+    if (ipc_sem_unlock(sem_id, (unsigned short)sem_idx) == -1 &&
+        errno != EIDRM && errno != EINVAL) {
+        rc = -1;
+        saved_errno = errno;
+    }
+
+    int should_wake_driver = 0;
+    if (ipc_sem_lock(sem_id, SEM_SHM_MUTEX) == 0) {
+        if (shm->entrances_busy[entrance_idx] > 0) {
+            shm->entrances_busy[entrance_idx]--;
+        }
+        int total_busy = 0;
+        for (int i = 0; i < METRO_NUM_ENTRANCES; ++i) {
+            total_busy += shm->entrances_busy[i];
+        }
+        int cur = shm->current_train_idx;
+        if (total_busy == 0 && cur >= 0 && cur < METRO_MAX_TRAINS &&
+            shm->trains[cur].state == TRAIN_DEPARTING) {
+            should_wake_driver = 1;
+        }
+        if (ipc_sem_unlock(sem_id, SEM_SHM_MUTEX) == -1 &&
+            errno != EIDRM && errno != EINVAL && rc == 0) {
+            rc = -1;
+            saved_errno = errno;
+        }
+    } else if (errno != EIDRM && errno != EINVAL && rc == 0) {
+        rc = -1;
+        saved_errno = errno;
+    }
+
+    if (should_wake_driver) {
+        if (ipc_sem_post(sem_id, SEM_TRAIN_DEPART) == -1 &&
+            errno != EIDRM && errno != EINVAL && rc == 0) {
+            rc = -1;
+            saved_errno = errno;
+        }
+    }
+
+    if (rc == -1) {
+        errno = saved_errno;
+    }
+    return rc;
+}
