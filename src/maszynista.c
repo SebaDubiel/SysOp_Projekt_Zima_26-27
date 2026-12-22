@@ -2,6 +2,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+#include "boarding.h"
 #include "common.h"
 #include "ipc.h"
 #include "logger.h"
@@ -9,8 +10,400 @@
 #include "signals.h"
 
 #include <errno.h>
+#include <signal.h>
 #include <stdlib.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t g_depart_alarm = 0;
+static volatile sig_atomic_t g_force_depart = 0;
+static volatile sig_atomic_t g_close_station = 0;
+
+static void handle_depart_alarm(int signum) {
+    (void)signum;
+    g_depart_alarm = 1;
+}
+
+static void handle_force_depart(int signum) {
+    (void)signum;
+    g_force_depart = 1;
+}
+
+static void handle_close_station(int signum) {
+    (void)signum;
+    g_close_station = 1;
+}
+
+static void timer_start_depart(int depart_sec) {
+    struct itimerval itv;
+    int sec = (depart_sec >= 1) ? depart_sec : 1;
+
+    /* Pierwszy SIGALRM po T s; powtórka co 0.5 s chroni przed wyścigiem przed msgrcv. */
+    itv.it_value.tv_sec = sec;
+    itv.it_value.tv_usec = 0;
+    itv.it_interval.tv_sec = 0;
+    itv.it_interval.tv_usec = 500000;
+
+    if (setitimer(ITIMER_REAL, &itv, NULL) == -1) {
+        metro_warn("setitimer(start)");
+    }
+}
+
+static void timer_stop(void) {
+    struct itimerval itv;
+    itv.it_value.tv_sec = 0;
+    itv.it_value.tv_usec = 0;
+    itv.it_interval.tv_sec = 0;
+    itv.it_interval.tv_usec = 0;
+
+    if (setitimer(ITIMER_REAL, &itv, NULL) == -1) {
+        metro_warn("setitimer(stop)");
+    }
+}
+
+static int random_trip_sec(unsigned int *seed, const SimConfig *cfg,
+                           MetroDirection dir) {
+    int min_s = (dir == DIR_A) ? cfg->trip_a_min_sec : cfg->trip_b_min_sec;
+    int max_s = (dir == DIR_A) ? cfg->trip_a_max_sec : cfg->trip_b_max_sec;
+
+    if (min_s < 0) {
+        min_s = 0;
+    }
+    if (max_s <= min_s) {
+        return min_s;
+    }
+    unsigned int span = (unsigned int)(max_s - min_s + 1);
+    return min_s + (int)(rand_r(seed) % span);
+}
+
+static void sleep_trip_sec(int seconds) {
+    if (seconds <= 0) {
+        return;
+    }
+    struct timespec req;
+    struct timespec rem;
+    req.tv_sec = seconds;
+    req.tv_nsec = 0;
+
+    while (nanosleep(&req, &rem) == -1) {
+        if (errno != EINTR || signals_stop_requested()) {
+            break;
+        }
+        /* SIGUSR1 w trakcie jazdy ignorujemy; SIGUSR2 zapamiętuje g_close_station. */
+        if (g_force_depart) {
+            g_force_depart = 0;
+        }
+        req = rem;
+    }
+}
+
+static void release_platform_locked(const MetroIpc *ipc, int train_id) {
+    if (ipc->shm->current_train_idx == train_id) {
+        ipc->shm->current_train_idx = -1;
+        ipc->shm->passengers_on_board = 0;
+        ipc->shm->bikes_on_board = 0;
+        if (ipc_sem_post(ipc->sem_id, SEM_PLATFORM_READY) == -1 &&
+            errno != EIDRM && errno != EINVAL) {
+            metro_warn("semop(post SEM_PLATFORM_READY)");
+        }
+    }
+}
+
+/**
+ * Zwraca: 1 gdy przejęto peron, 0 gdy kończymy (stacja zamknięta lub stop),
+ *        -1 przy błędzie IPC.
+ */
+static int acquire_platform(const MetroIpc *ipc, int train_id,
+                            MetroDirection *out_dir, int *out_closed) {
+    while (!signals_stop_requested()) {
+        if (ipc_sem_lock(ipc->sem_id, SEM_SHM_MUTEX) == -1) {
+            if (errno == EIDRM || errno == EINVAL) {
+                *out_closed = 1;
+                return 0;
+            }
+            metro_warn("semop(lock SEM_SHM_MUTEX)");
+            return -1;
+        }
+
+        if (g_close_station && ipc->shm->station_open) {
+            ipc->shm->station_open = 0;
+        }
+        if (!ipc->shm->station_open) {
+            ipc_sem_unlock(ipc->sem_id, SEM_SHM_MUTEX);
+            *out_closed = 1;
+            return 0;
+        }
+
+        if (ipc->shm->current_train_idx == -1) {
+            ipc->shm->current_train_idx = train_id;
+            ipc->shm->current_dir = ipc->shm->trains[train_id].direction;
+            ipc->shm->passengers_on_board = 0;
+            ipc->shm->bikes_on_board = 0;
+            ipc->shm->trains[train_id].state = TRAIN_BOARDING;
+            ipc->shm->trains[train_id].passengers = 0;
+            ipc->shm->trains[train_id].bikes = 0;
+            *out_dir = ipc->shm->current_dir;
+            *out_closed = 0;
+
+            /* Zużyj ewentualny zaległy token wybudzenia, by semafor nie rósł bez limitu. */
+            (void)ipc_sem_op(ipc->sem_id, SEM_PLATFORM_READY, -1, IPC_NOWAIT, 0);
+
+            if (ipc_sem_unlock(ipc->sem_id, SEM_SHM_MUTEX) == -1) {
+                metro_warn("semop(unlock SEM_SHM_MUTEX)");
+                return -1;
+            }
+            return 1;
+        }
+
+        if (ipc_sem_unlock(ipc->sem_id, SEM_SHM_MUTEX) == -1) {
+            metro_warn("semop(unlock SEM_SHM_MUTEX)");
+            return -1;
+        }
+
+        if (ipc_sem_wait_intr(ipc->sem_id, SEM_PLATFORM_READY) == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EIDRM || errno == EINVAL) {
+                *out_closed = 1;
+                return 0;
+            }
+            metro_warn("semop(wait SEM_PLATFORM_READY)");
+            return -1;
+        }
+    }
+
+    *out_closed = 1;
+    return 0;
+}
+
+static void drain_queue_closed(const MetroIpc *ipc, MetroLogger *logger,
+                               int train_id) {
+    BoardReqMsg req;
+    while (!signals_stop_requested()) {
+        ssize_t n = ipc_msg_recv(ipc->msg_board_id, &req, BOARD_REQ_SIZE,
+                                 -MSG_BOARD_REQ_VIP, IPC_NOWAIT, 0);
+        if (n < 0) {
+            if (errno != ENOMSG && errno != EIDRM && errno != EINVAL) {
+                metro_warn("msgrcv(drain_queue_closed)");
+            }
+            break;
+        }
+
+        if (ipc_sem_lock(ipc->sem_id, SEM_SHM_MUTEX) == 0) {
+            ipc->shm->passengers_rejected++;
+            (void)ipc_sem_unlock(ipc->sem_id, SEM_SHM_MUTEX);
+        }
+
+        if (req.passenger_pid > 0) {
+            BoardRespMsg resp;
+            resp.mtype = 0;
+            resp.boarded = 0;
+            resp.train_id = train_id;
+            resp.reject_reason = BOARD_ERR_CLOSED;
+            if (boarding_send_response(ipc->msg_board_id,
+                                       req.passenger_pid, &resp) == -1 &&
+                errno != EIDRM && errno != EINVAL) {
+                metro_warn("msgsnd(drain_queue_closed)");
+            }
+        }
+
+        logger_log(logger, LOG_INFO,
+                   "Sklad #%d odrzucil PID=%ld po zamknieciu stacji (powod=%s).",
+                   train_id, (long)req.passenger_pid,
+                   boarding_reason_str(BOARD_ERR_CLOSED));
+    }
+}
+
+static void rollback_accepted_passenger(const MetroIpc *ipc, int train_id,
+                                        const BoardReqMsg *req) {
+    int should_wake = 0;
+    if (ipc_sem_lock(ipc->sem_id, SEM_SHM_MUTEX) == 0) {
+        ipc->shm->passengers_on_board -= req->seats_needed;
+        if (ipc->shm->passengers_on_board < 0) {
+            ipc->shm->passengers_on_board = 0;
+        }
+        ipc->shm->bikes_on_board -= req->has_bike;
+        if (ipc->shm->bikes_on_board < 0) {
+            ipc->shm->bikes_on_board = 0;
+        }
+        ipc->shm->trains[train_id].passengers = ipc->shm->passengers_on_board;
+        ipc->shm->trains[train_id].bikes = ipc->shm->bikes_on_board;
+        ipc->shm->passengers_boarded -= req->seats_needed;
+        if (ipc->shm->passengers_boarded < 0) {
+            ipc->shm->passengers_boarded = 0;
+        }
+        if (req->entrance_idx >= 0 && req->entrance_idx < METRO_NUM_ENTRANCES &&
+            ipc->shm->entrances_busy[req->entrance_idx] > 0) {
+            ipc->shm->entrances_busy[req->entrance_idx]--;
+        }
+        int total_busy = 0;
+        for (int i = 0; i < METRO_NUM_ENTRANCES; ++i) {
+            total_busy += ipc->shm->entrances_busy[i];
+        }
+        if (total_busy == 0 && ipc->shm->current_train_idx == train_id &&
+            ipc->shm->trains[train_id].state == TRAIN_DEPARTING) {
+            should_wake = 1;
+        }
+        (void)ipc_sem_unlock(ipc->sem_id, SEM_SHM_MUTEX);
+    }
+
+    if (should_wake) {
+        (void)ipc_sem_post(ipc->sem_id, SEM_TRAIN_DEPART);
+    }
+}
+
+static void process_board_request(const MetroIpc *ipc, MetroLogger *logger,
+                                  int train_id, MetroDirection train_dir,
+                                  const BoardReqMsg *req) {
+    BoardRespMsg resp;
+    resp.mtype = 0;
+    resp.boarded = 0;
+    resp.train_id = train_id;
+    resp.reject_reason = BOARD_ERR_INVALID;
+
+    if (boarding_validate_request(req) == -1) {
+        if (ipc_sem_lock(ipc->sem_id, SEM_SHM_MUTEX) == 0) {
+            ipc->shm->passengers_rejected++;
+            (void)ipc_sem_unlock(ipc->sem_id, SEM_SHM_MUTEX);
+        }
+        if (req->passenger_pid > 0) {
+            (void)boarding_send_response(ipc->msg_board_id,
+                                         req->passenger_pid, &resp);
+        }
+        logger_log(logger, LOG_INFO,
+                   "Sklad #%d odrzucil niepoprawne zadanie PID=%ld (powod=%s).",
+                   train_id, (long)req->passenger_pid,
+                   boarding_reason_str(BOARD_ERR_INVALID));
+        return;
+    }
+
+    int accepted = 0;
+    int on_board_now = 0;
+    int bikes_now = 0;
+    int cap_p = 0;
+    int cap_r = 0;
+
+    if (ipc_sem_lock(ipc->sem_id, SEM_SHM_MUTEX) == -1) {
+        if (errno != EIDRM && errno != EINVAL) {
+            metro_warn("semop(lock SEM_SHM_MUTEX)");
+        }
+        return;
+    }
+
+    if (g_close_station && ipc->shm->station_open) {
+        ipc->shm->station_open = 0;
+    }
+
+    int closed = !ipc->shm->station_open;
+    int still_boarding = (ipc->shm->current_train_idx == train_id &&
+                          ipc->shm->trains[train_id].state == TRAIN_BOARDING &&
+                          !g_depart_alarm && !g_force_depart &&
+                          !ipc->shm->force_depart);
+
+    cap_p = ipc->shm->cfg.train_capacity_p;
+    cap_r = ipc->shm->cfg.bike_capacity_r;
+
+    int perm_reject = 0;
+    if (closed) {
+        resp.reject_reason = BOARD_ERR_CLOSED;
+        perm_reject = 1;
+    } else if (!still_boarding) {
+        resp.reject_reason = BOARD_ERR_DEPARTING;
+    } else if (req->ticket_id <= 0) {
+        resp.reject_reason = BOARD_ERR_NO_TICKET;
+        perm_reject = 1;
+    } else if (req->direction != train_dir) {
+        resp.reject_reason = BOARD_ERR_WRONG_DIR;
+    } else if (ipc->shm->passengers_on_board + req->seats_needed > cap_p) {
+        resp.reject_reason = BOARD_ERR_NO_SPACE;
+    } else if (req->has_bike && (ipc->shm->bikes_on_board + 1 > cap_r)) {
+        resp.reject_reason = BOARD_ERR_NO_SPACE;
+    } else {
+        accepted = 1;
+        resp.boarded = 1;
+        resp.reject_reason = BOARD_OK;
+        ipc->shm->passengers_on_board += req->seats_needed;
+        ipc->shm->bikes_on_board += req->has_bike;
+        ipc->shm->trains[train_id].passengers = ipc->shm->passengers_on_board;
+        ipc->shm->trains[train_id].bikes = ipc->shm->bikes_on_board;
+        ipc->shm->passengers_boarded += req->seats_needed;
+        ipc->shm->entrances_busy[req->entrance_idx]++;
+    }
+
+    if (perm_reject) {
+        ipc->shm->passengers_rejected++;
+    }
+    on_board_now = ipc->shm->passengers_on_board;
+    bikes_now = ipc->shm->bikes_on_board;
+
+    if (ipc_sem_unlock(ipc->sem_id, SEM_SHM_MUTEX) == -1 &&
+        errno != EIDRM && errno != EINVAL) {
+        metro_warn("semop(unlock SEM_SHM_MUTEX)");
+    }
+
+    if (boarding_send_response(ipc->msg_board_id, req->passenger_pid,
+                               &resp) == -1) {
+        if (errno != EIDRM && errno != EINVAL) {
+            metro_warn("msgsnd(BoardRespMsg)");
+        }
+        if (accepted) {
+            rollback_accepted_passenger(ipc, train_id, req);
+        }
+        return;
+    }
+
+    if (accepted) {
+        logger_log(logger, LOG_INFO,
+                   "Sklad #%d wpuscil PID=%ld (bilet=%d, %s, miejsca=%d, rower=%d, "
+                   "wejscie=%d, stan=%d/%d, rowery=%d/%d).",
+                   train_id, (long)req->passenger_pid, req->ticket_id,
+                   req->is_vip ? "VIP" : "STD", req->seats_needed,
+                   req->has_bike, req->entrance_idx,
+                   on_board_now, cap_p, bikes_now, cap_r);
+    } else {
+        logger_log(logger, LOG_INFO,
+                   "Sklad #%d odmowil PID=%ld (bilet=%d, powod=%s).",
+                   train_id, (long)req->passenger_pid, req->ticket_id,
+                   boarding_reason_str(resp.reject_reason));
+    }
+}
+
+static void wait_entrances_clear(const MetroIpc *ipc, MetroLogger *logger,
+                                 int train_id, int busy_sum) {
+    if (busy_sum <= 0 || signals_stop_requested()) {
+        return;
+    }
+
+    logger_log(logger, LOG_INFO,
+               "Sklad #%d zamyka drzwi - czeka na oproznienie wejsc (w progu=%d).",
+               train_id, busy_sum);
+
+    while (!signals_stop_requested()) {
+        if (ipc_sem_wait_intr(ipc->sem_id, SEM_TRAIN_DEPART) == 0) {
+            break;
+        }
+        if (errno == EIDRM || errno == EINVAL) {
+            break;
+        }
+        if (errno != EINTR) {
+            metro_warn("semop(wait SEM_TRAIN_DEPART)");
+            break;
+        }
+        /* Po sygnale (np. spóźniony SIGALRM/SIGUSR1) sprawdź stan wejść. */
+        if (ipc_sem_lock(ipc->sem_id, SEM_SHM_MUTEX) == 0) {
+            int sum = 0;
+            for (int i = 0; i < METRO_NUM_ENTRANCES; ++i) {
+                sum += ipc->shm->entrances_busy[i];
+            }
+            (void)ipc_sem_unlock(ipc->sem_id, SEM_SHM_MUTEX);
+            if (sum == 0) {
+                break;
+            }
+        }
+    }
+}
 
 int main(int argc, char *argv[]) {
     if (argc != 2) {
@@ -25,7 +418,12 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
-    if (signals_install_shutdown_handlers() == -1) {
+    if (signals_install_shutdown_handlers() == -1 ||
+        signals_install_handler(SIGALRM, handle_depart_alarm, 0) == -1 ||
+        signals_install_handler(METRO_SIG_FORCE_DEPART,
+                                handle_force_depart, 0) == -1 ||
+        signals_install_handler(METRO_SIG_CLOSE_STATION,
+                                handle_close_station, 0) == -1) {
         return EXIT_FAILURE;
     }
 
@@ -49,7 +447,7 @@ int main(int argc, char *argv[]) {
 
     if (train_id >= ipc.shm->cfg.num_trains) {
         int max_id = ipc.shm->cfg.num_trains - 1;
-        ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX);
+        (void)ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX);
         metro_error_msg("Identyfikator pociągu #%d poza zakresem [0..%d].",
                         train_id, max_id);
         logger_close(&logger);
@@ -57,32 +455,215 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
+    SimConfig cfg = ipc.shm->cfg;
     ipc.shm->trains[train_id].pid = getpid();
     ipc.shm->trains_active++;
-    MetroDirection dir = ipc.shm->trains[train_id].direction;
+    MetroDirection start_dir = ipc.shm->trains[train_id].direction;
 
     if (ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX) == -1) {
         metro_warn("semop(unlock SEM_SHM_MUTEX)");
     }
 
-    logger_log(&logger, LOG_INFO, "Maszynista skladu #%d uruchomiony (kierunek=%s).",
-               train_id, metro_dir_str(dir));
+    unsigned int seed = (unsigned int)time(NULL) ^
+                        ((unsigned int)getpid() * 2654435761u) ^
+                        (unsigned int)(train_id + 1);
 
-    signals_wait_for_stop();
+    logger_log(&logger, LOG_INFO,
+               "Maszynista skladu #%d uruchomiony (kierunek=%s, P=%d, R=%d, T=%ds).",
+               train_id, metro_dir_str(start_dir),
+               cfg.train_capacity_p, cfg.bike_capacity_r,
+               cfg.depart_interval_sec);
+
+    while (!signals_stop_requested()) {
+        MetroDirection dir = DIR_A;
+        int closed = 0;
+        int acq = acquire_platform(&ipc, train_id, &dir, &closed);
+        if (acq <= 0) {
+            if (closed && !signals_stop_requested()) {
+                drain_queue_closed(&ipc, &logger, train_id);
+            }
+            break;
+        }
+
+        /* Świeży skład na peronie: wyzeruj flagi sprzed postoju i uruchom zegar T. */
+        g_depart_alarm = 0;
+        g_force_depart = 0;
+        timer_start_depart(cfg.depart_interval_sec);
+
+        logger_log(&logger, LOG_INFO,
+                   "Sklad #%d podstawiony na peron (kierunek=%s, P=%d, R=%d, T=%ds).",
+                   train_id, metro_dir_str(dir),
+                   cfg.train_capacity_p, cfg.bike_capacity_r,
+                   cfg.depart_interval_sec);
+
+        /* Pętla przyjmowania pasażerów (bez busy waiting). */
+        const char *depart_reason = "timer";
+        while (!signals_stop_requested()) {
+            int shm_force = 0;
+            int shm_closed = 0;
+            if (ipc_sem_lock(ipc.sem_id, SEM_SHM_MUTEX) == 0) {
+                if (g_close_station && ipc.shm->station_open) {
+                    ipc.shm->station_open = 0;
+                }
+                shm_force = ipc.shm->force_depart;
+                shm_closed = !ipc.shm->station_open;
+                (void)ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX);
+            }
+
+            if (shm_closed) {
+                depart_reason = "SIGUSR2";
+                break;
+            }
+            if (g_force_depart || shm_force) {
+                depart_reason = "SIGUSR1";
+                break;
+            }
+            if (g_depart_alarm) {
+                depart_reason = "timer";
+                break;
+            }
+
+            BoardReqMsg req;
+            if (boarding_recv_request_vip_first(ipc.msg_board_id, &req) == -1) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno != EIDRM && errno != EINVAL) {
+                    metro_warn("boarding_recv_request_vip_first");
+                }
+                break;
+            }
+
+            process_board_request(&ipc, &logger, train_id, dir, &req);
+        }
+
+        timer_stop();
+
+        int busy_sum = 0;
+        int on_board = 0;
+        int bikes = 0;
+        int is_closed = 0;
+
+        if (ipc_sem_lock(ipc.sem_id, SEM_SHM_MUTEX) == 0) {
+            if (g_close_station && ipc.shm->station_open) {
+                ipc.shm->station_open = 0;
+            }
+            ipc.shm->trains[train_id].state = TRAIN_DEPARTING;
+            ipc.shm->force_depart = 0;
+            for (int i = 0; i < METRO_NUM_ENTRANCES; ++i){
+                busy_sum += ipc.shm->entrances_busy[i];
+            }
+            on_board = ipc.shm->passengers_on_board;
+            bikes = ipc.shm->bikes_on_board;
+            is_closed = !ipc.shm->station_open;
+            (void)ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX);
+        }
+
+        wait_entrances_clear(&ipc, &logger, train_id, busy_sum);
+
+        if (signals_stop_requested()) {
+            break;
+        }
+
+        /* Po zamknięciu stacji pusty skład nie rusza w kurs — kończy pracę. */
+        if (is_closed && on_board == 0) {
+            if (ipc_sem_lock(ipc.sem_id, SEM_SHM_MUTEX) == 0) {
+                release_platform_locked(&ipc, train_id);
+                (void)ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX);
+            }
+            drain_queue_closed(&ipc, &logger, train_id);
+            logger_log(&logger, LOG_INFO,
+                       "Sklad #%d konczy prace bez kursu (stacja zamknieta, 0 pasazerow).",
+                       train_id);
+            break;
+        }
+
+        if (on_board > cfg.train_capacity_p || bikes > cfg.bike_capacity_r) {
+            logger_log(&logger, LOG_INFO,
+                       "BLAD NIEZMIENNIKA skladu #%d: pas=%d/%d, row=%d/%d.",
+                       train_id, on_board, cfg.train_capacity_p,
+                       bikes, cfg.bike_capacity_r);
+        }
+
+        /* Odjazd: zwolnienie peronu natychmiast udostępnia go kolejnemu składowi. */
+        if (ipc_sem_lock(ipc.sem_id, SEM_SHM_MUTEX) == 0) {
+            on_board = ipc.shm->passengers_on_board;
+            bikes = ipc.shm->bikes_on_board;
+            ipc.shm->trains[train_id].state = TRAIN_IN_TRANSIT;
+            ipc.shm->trains[train_id].passengers = on_board;
+            ipc.shm->trains[train_id].bikes = bikes;
+            release_platform_locked(&ipc, train_id);
+            (void)ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX);
+        }
+
+        g_depart_alarm = 0;
+        g_force_depart = 0;
+
+        int trip_sec = random_trip_sec(&seed, &cfg, dir);
+        logger_log(&logger, LOG_INFO,
+                   "Sklad #%d odjezdza w kierunku %s (pasazerowie=%d/%d, "
+                   "rowery=%d/%d, czas_kursu=%ds, powod=%s).",
+                   train_id, metro_dir_str(dir),
+                   on_board, cfg.train_capacity_p,
+                   bikes, cfg.bike_capacity_r,
+                   trip_sec, depart_reason);
+
+        sleep_trip_sec(trip_sec);
+        if (signals_stop_requested()) {
+            break;
+        }
+
+        MetroDirection next_dir = (dir == DIR_A) ? DIR_B : DIR_A;
+        int closed_after_trip = 0;
+
+        if (ipc_sem_lock(ipc.sem_id, SEM_SHM_MUTEX) == 0) {
+            ipc.shm->trains[train_id].trips_completed++;
+            ipc.shm->trains[train_id].total_carried += on_board;
+            ipc.shm->passengers_delivered += on_board;
+            ipc.shm->trains[train_id].passengers = 0;
+            ipc.shm->trains[train_id].bikes = 0;
+            ipc.shm->trains[train_id].direction = next_dir;
+            if (g_close_station && ipc.shm->station_open) {
+                ipc.shm->station_open = 0;
+            }
+            closed_after_trip = !ipc.shm->station_open;
+            (void)ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX);
+        }
+
+        g_force_depart = 0;
+        logger_log(&logger, LOG_INFO,
+                   "Sklad #%d zakonczyl kurs w kierunku %s (dostarczono=%d, "
+                   "nowy_kierunek=%s).",
+                   train_id, metro_dir_str(dir), on_board,
+                   metro_dir_str(next_dir));
+
+        if (closed_after_trip) {
+            drain_queue_closed(&ipc, &logger, train_id);
+            break;
+        }
+    }
+
+    timer_stop();
 
     if (ipc_sem_lock(ipc.sem_id, SEM_SHM_MUTEX) == 0) {
+        release_platform_locked(&ipc, train_id);
         ipc.shm->trains[train_id].state = TRAIN_FINISHED;
+        ipc.shm->trains[train_id].passengers = 0;
+        ipc.shm->trains[train_id].bikes = 0;
         if (ipc.shm->trains_active > 0) {
             ipc.shm->trains_active--;
         }
+        /* Obudź ewentualnego innego czekającego maszynistę przy zamykaniu. */
+        (void)ipc_sem_post(ipc.sem_id, SEM_PLATFORM_READY);
         if (ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX) == -1 &&
             errno != EIDRM && errno != EINVAL) {
             metro_warn("semop(unlock SEM_SHM_MUTEX)");
         }
     }
 
-    logger_log(&logger, LOG_INFO, "Maszynista skladu #%d konczy prace (sygnal=%d).",
-               train_id, signals_last_stop_signal());
+    logger_log(&logger, LOG_INFO,
+               "Maszynista skladu #%d konczy prace (sygnal=%d, zamknieta=%d).",
+               train_id, signals_last_stop_signal(), (int)g_close_station);
 
     logger_close(&logger);
     ipc_detach_all(&ipc);
