@@ -11,15 +11,31 @@
 #include <errno.h>
 #include <limits.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+typedef enum {
+    ROLE_UNKNOWN = 0,
+    ROLE_ZAWIADOWCA,
+    ROLE_KASA,
+    ROLE_PASAZER,
+    ROLE_MASZYNISTA
+} ChildRole;
+
+typedef struct {
+    int force_depart_sec;
+    int close_after_sec;
+    int no_passengers;
+} MetroRunOptions;
+
 typedef struct {
     pid_t zawiadowca;
     pid_t kasa;
+    pid_t pasazer;
     pid_t maszynisci[METRO_MAX_TRAINS];
     int maszynisci_count;
 } ChildPids;
@@ -27,24 +43,33 @@ typedef struct {
 static void children_reset(ChildPids *children) {
     children->zawiadowca = -1;
     children->kasa = -1;
+    children->pasazer = -1;
     children->maszynisci_count = 0;
-    for (int i = 0; i < METRO_MAX_TRAINS; i++) {
+    for (int i = 0; i < METRO_MAX_TRAINS; ++i) {
         children->maszynisci[i] = -1;
     }
 }
 
-static int children_active_count(const ChildPids *children) {
+static int maszynisci_active_count(const ChildPids *children) {
     int count = 0;
+    for (int i = 0; i < children->maszynisci_count; ++i) {
+        if (children->maszynisci[i] > 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static int children_active_count(const ChildPids *children) {
+    int count = maszynisci_active_count(children);
     if (children->zawiadowca > 0) {
         count++;
     }
     if (children->kasa > 0) {
         count++;
     }
-    for (int i = 0; i < children->maszynisci_count; i++) {
-        if (children->maszynisci[i] > 0) {
-            count++;
-        }
+    if (children->pasazer > 0) {
+        count++;
     }
     return count;
 }
@@ -60,33 +85,40 @@ static void kill_child_if_alive(pid_t pid) {
 }
 
 static void terminate_children(const ChildPids *children) {
+    kill_child_if_alive(children->pasazer);
     kill_child_if_alive(children->zawiadowca);
     kill_child_if_alive(children->kasa);
-    for (int i = 0; i < children->maszynisci_count; i++) {
+    for (int i = 0; i < children->maszynisci_count; ++i) {
         kill_child_if_alive(children->maszynisci[i]);
     }
 }
 
-static void clear_child_pid(ChildPids *children, pid_t pid,
-                            char *label, size_t label_size) {
+static ChildRole clear_child_pid(ChildPids *children, pid_t pid,
+                                 char *label, size_t label_size) {
     if (children->zawiadowca == pid) {
         children->zawiadowca = -1;
         snprintf(label, label_size, "ZAWIADOWCA");
-        return;
+        return ROLE_ZAWIADOWCA;
     }
     if (children->kasa == pid) {
         children->kasa = -1;
         snprintf(label, label_size, "KASA");
-        return;
+        return ROLE_KASA;
     }
-    for (int i = 0; i < children->maszynisci_count; i++) {
+    if (children->pasazer == pid) {
+        children->pasazer = -1;
+        snprintf(label, label_size, "GENERATOR");
+        return ROLE_PASAZER;
+    }
+    for (int i = 0; i < children->maszynisci_count; ++i) {
         if (children->maszynisci[i] == pid) {
             children->maszynisci[i] = -1;
             snprintf(label, label_size, "MASZYNISTA #%d", i);
-            return;
+            return ROLE_MASZYNISTA;
         }
     }
     snprintf(label, label_size, "NIEZNANY");
+    return ROLE_UNKNOWN;
 }
 
 static int build_bin_path(const char *argv0, const char *name,
@@ -120,7 +152,8 @@ static pid_t spawn_child(const char *bin_path, char *const argv[],
     pid_t pid = fork();
     if (pid == -1) {
         metro_warn("fork");
-        logger_log(logger, LOG_ERROR, "Nie udalo sie uruchomic %s (fork).", label);
+        logger_log(logger, LOG_ERROR,
+                   "Nie udalo sie uruchomic %s (fork).", label);
         return -1;
     }
 
@@ -145,9 +178,75 @@ static void mark_simulation_stopped(MetroIpc *ipc) {
     }
 }
 
-static void reap_all_children(ChildPids *children, MetroIpc *ipc,
-                              MetroLogger *logger, int initial_stop_sent) {
+static int is_station_closed(MetroIpc *ipc) {
+    int closed = 0;
+    if (ipc_sem_lock(ipc->sem_id, SEM_SHM_MUTEX) == 0) {
+        closed = !ipc->shm->station_open;
+        if (ipc_sem_unlock(ipc->sem_id, SEM_SHM_MUTEX) == -1 &&
+            errno != EIDRM && errno != EINVAL) {
+            metro_warn("semop(unlock SEM_SHM_MUTEX)");
+        }
+    }
+    return closed;
+}
+
+static void trigger_graceful_close(const ChildPids *children, MetroIpc *ipc,
+                                   MetroLogger *logger) {
+    pid_t zaw_pid = -1;
+    pid_t train_pids[METRO_MAX_TRAINS];
+    int train_count = 0;
+    int was_open = 0;
+
+    if (ipc_sem_lock(ipc->sem_id, SEM_SHM_MUTEX) == 0) {
+        was_open = ipc->shm->station_open;
+        ipc->shm->station_open = 0;
+        zaw_pid = ipc->shm->pid_zawiadowca;
+        int n = ipc->shm->cfg.num_trains;
+        if (n > METRO_MAX_TRAINS) {
+            n = METRO_MAX_TRAINS;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (ipc->shm->trains[i].pid > 0 &&
+                ipc->shm->trains[i].state != TRAIN_FINISHED) {
+                train_pids[train_count++] = ipc->shm->trains[i].pid;
+            }
+        }
+        if (ipc_sem_unlock(ipc->sem_id, SEM_SHM_MUTEX) == -1 &&
+            errno != EIDRM && errno != EINVAL) {
+            metro_warn("semop(unlock SEM_SHM_MUTEX)");
+        }
+    }
+
+    if (was_open) {
+        logger_log(logger, LOG_SIGNAL,
+                   "Zamykanie stacji po zakonczeniu naplywu pasazerow (czekam na powrot skladow).");
+    }
+
+    if (children->zawiadowca > 0 && zaw_pid > 0) {
+        errno = 0;
+        if (kill(zaw_pid, METRO_SIG_CLOSE_STATION) == 0) {
+            return;
+        }
+        if (errno != ESRCH) {
+            metro_warn("kill(SIGUSR2 zawiadowca)");
+        }
+    }
+
+    /* Fallback, gdy zawiadowca nie zdążył się zarejestrować lub już wyszedł. */
+    for (int i = 0; i < train_count; ++i) {
+        errno = 0;
+        if (kill(train_pids[i], METRO_SIG_CLOSE_STATION) == -1 &&
+            errno != ESRCH) {
+            metro_warn("kill(SIGUSR2 maszynista)");
+        }
+    }
+}
+
+static int reap_all_children(ChildPids *children, MetroIpc *ipc,
+                             MetroLogger *logger, int initial_stop_sent) {
     int stop_sent = initial_stop_sent;
+    int close_sent = 0;
+    int had_unexpected_error = 0;
 
     while (children_active_count(children) > 0) {
         if (!stop_sent && signals_stop_requested()) {
@@ -170,38 +269,73 @@ static void reap_all_children(ChildPids *children, MetroIpc *ipc,
                 break;
             }
             metro_warn("waitpid");
+            had_unexpected_error = 1;
             break;
         }
 
         char label[32];
-        clear_child_pid(children, pid, label, sizeof(label));
+        ChildRole role = clear_child_pid(children, pid, label, sizeof(label));
 
+        int clean_zero_exit = (WIFEXITED(status) && WEXITSTATUS(status) == 0);
         if (WIFEXITED(status)) {
-            logger_log(logger, LOG_INFO, "Proces %s (pid=%ld) zakonczyl sie kodem %d.",
+            logger_log(logger, clean_zero_exit ? LOG_INFO : LOG_WARN,
+                       "Proces %s (pid=%ld) zakonczyl sie kodem %d.",
                        label, (long)pid, WEXITSTATUS(status));
         } else if (WIFSIGNALED(status)) {
-            logger_log(logger, LOG_WARN, "Proces %s (pid=%ld) przerwany sygnalem %d.",
+            logger_log(logger, stop_sent ? LOG_INFO : LOG_WARN,
+                       "Proces %s (pid=%ld) przerwany sygnalem %d.",
                        label, (long)pid, WTERMSIG(status));
         }
 
-        if (!stop_sent) {
+        if (stop_sent) {
+            continue;
+        }
+
+        if (role == ROLE_PASAZER && clean_zero_exit) {
+            if (!close_sent) {
+                close_sent = 1;
+                trigger_graceful_close(children, ipc, logger);
+            }
+        } else if (role == ROLE_MASZYNISTA && clean_zero_exit &&
+                   (close_sent || is_station_closed(ipc))) {
+            close_sent = 1;
+        } else {
             stop_sent = 1;
+            had_unexpected_error = 1;
             logger_log(logger, LOG_WARN,
-                       "Wczesne zakonczenie procesu %s; zatrzymuje pozostale.", label);
+                       "Nieoczekiwane zakonczenie procesu %s; zatrzymuje pozostale.",
+                       label);
+            mark_simulation_stopped(ipc);
+            terminate_children(children);
+            continue;
+        }
+
+        if (!stop_sent && children->pasazer <= 0 &&
+            maszynisci_active_count(children) == 0) {
+            stop_sent = 1;
+            logger_log(logger, LOG_INFO,
+                       "Wszystkie sklady zakonczyly kursy; zamykam kase i zawiadowce.");
             mark_simulation_stopped(ipc);
             terminate_children(children);
         }
     }
+
+    return had_unexpected_error;
 }
 
 /**
  * Zwraca: 0 = OK, 1 = wyświetlono pomoc (-h), -1 = błąd argumentów.
  */
-static int parse_cli_args(int argc, char *argv[], SimConfig *cfg) {
+static int parse_cli_args(int argc, char *argv[], SimConfig *cfg,
+                          MetroRunOptions *run_opts) {
+    run_opts->force_depart_sec = 0;
+    run_opts->close_after_sec = 0;
+    run_opts->no_passengers = 0;
+
     opterr = 0;
     int opt;
 
-    while ((opt = getopt(argc, argv, ":n:p:r:t:m:c:b:h")) != -1) {
+    while ((opt = getopt(argc, argv, ":n:p:r:t:m:c:b:v:f:d:xh")) != -1) {
         switch (opt) {
             case 'n':
                 if (metro_parse_int(optarg, 1, METRO_MAX_TRAINS, &cfg->num_trains) == -1) {
@@ -250,6 +384,31 @@ static int parse_cli_args(int argc, char *argv[], SimConfig *cfg) {
                     return -1;
                 }
                 break;
+            case 'v':
+                if (metro_parse_int(optarg, 0, 1000, &cfg->vip_permille) == -1) {
+                    metro_error_msg("Niepoprawna wartość -v '%s' [0..1000].", optarg);
+                    return -1;
+                }
+                break;
+            case 'f':
+                if (metro_parse_int(optarg, 0, METRO_MAX_TIME_SEC,
+                                    &run_opts->force_depart_sec) == -1) {
+                    metro_error_msg("Niepoprawna wartość -f '%s' [0..%d].",
+                                    optarg, METRO_MAX_TIME_SEC);
+                    return -1;
+                }
+                break;
+            case 'd':
+                if (metro_parse_int(optarg, 0, METRO_MAX_TIME_SEC,
+                                    &run_opts->close_after_sec) == -1) {
+                    metro_error_msg("Niepoprawna wartość -d '%s' [0..%d].",
+                                    optarg, METRO_MAX_TIME_SEC);
+                    return -1;
+                }
+                break;
+            case 'x':
+                run_opts->no_passengers = 1;
+                break;
             case 'h':
                 metro_print_usage(argv[0]);
                 return 1;
@@ -273,9 +432,10 @@ static int parse_cli_args(int argc, char *argv[], SimConfig *cfg) {
 
 int main(int argc, char *argv[]) {
     SimConfig cfg;
+    MetroRunOptions run_opts;
     metro_config_defaults(&cfg);
 
-    int parse_rc = parse_cli_args(argc, argv, &cfg);
+    int parse_rc = parse_cli_args(argc, argv, &cfg, &run_opts);
     if (parse_rc == 1) {
         return EXIT_SUCCESS;
     }
@@ -312,14 +472,17 @@ int main(int argc, char *argv[]) {
     ipc.shm->station_open = 1;
     ipc.shm->current_train_idx = -1;
     ipc.shm->next_ticket_id = 1;
-    for (int i = 0; i < cfg.num_trains; i++) {
+    for (int i = 0; i < cfg.num_trains; ++i) {
         ipc.shm->trains[i].id = i;
         ipc.shm->trains[i].state = TRAIN_WAITING;
         ipc.shm->trains[i].direction = (i % 2 == 0) ? DIR_A : DIR_B;
     }
 
     logger_write_header(&logger, &cfg);
-    logger_log(&logger, LOG_EVENT, "Zasoby IPC utworzone (prawa 0600); stacja zainicjalizowana.");
+    logger_log(&logger, LOG_EVENT,
+               "Zasoby IPC utworzone (prawa 0600); auto_SIGUSR1=%ds, auto_SIGUSR2=%ds, generator=%s.",
+               run_opts.force_depart_sec, run_opts.close_after_sec,
+               run_opts.no_passengers ? "OFF" : "ON");
 
     if (ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX) == -1) {
         metro_warn("semop(unlock SEM_SHM_MUTEX)");
@@ -337,7 +500,13 @@ int main(int argc, char *argv[]) {
         metro_error_msg("Zbyt długa ścieżka do programu zawiadowca.");
         spawn_failed = 1;
     } else {
-        char *child_argv[] = { path_buf, NULL };
+        char flag_f[] = "-f";
+        char flag_d[] = "-d";
+        char force_buf[16];
+        char close_buf[16];
+        snprintf(force_buf, sizeof(force_buf), "%d", run_opts.force_depart_sec);
+        snprintf(close_buf, sizeof(close_buf), "%d", run_opts.close_after_sec);
+        char *child_argv[] = { path_buf, flag_f, force_buf, flag_d, close_buf, NULL };
         children.zawiadowca = spawn_child(path_buf, child_argv, &logger, "ZAWIADOWCA");
         if (children.zawiadowca == -1) {
             spawn_failed = 1;
@@ -357,7 +526,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    for (int i = 0; i < cfg.num_trains && !spawn_failed; i++) {
+    for (int i = 0; i < cfg.num_trains && !spawn_failed; ++i) {
         if (build_bin_path(argv[0], "maszynista", path_buf, sizeof(path_buf)) == -1) {
             metro_error_msg("Zbyt długa ścieżka do programu maszynista.");
             spawn_failed = 1;
@@ -378,15 +547,29 @@ int main(int argc, char *argv[]) {
         children.maszynisci_count = i + 1;
     }
 
+    if (!spawn_failed && !run_opts.no_passengers) {
+        if (build_bin_path(argv[0], "pasazer", path_buf, sizeof(path_buf)) == -1) {
+            metro_error_msg("Zbyt długa ścieżka do programu pasazer.");
+            spawn_failed = 1;
+        } else {
+            char *child_argv[] = { path_buf, NULL };
+            children.pasazer = spawn_child(path_buf, child_argv, &logger, "GENERATOR");
+            if (children.pasazer == -1) {
+                spawn_failed = 1;
+            }
+        }
+    }
+
+    int had_error = 0;
     if (spawn_failed) {
         mark_simulation_stopped(&ipc);
         terminate_children(&children);
-        reap_all_children(&children, &ipc, &logger, 1);
+        (void)reap_all_children(&children, &ipc, &logger, 1);
     } else {
         logger_log(&logger, LOG_INFO,
-                   "Wszystkie procesy sterujace aktywne (Ctrl+C lub kill -TERM %ld aby zakonczyc).",
-                   (long)getpid());
-        reap_all_children(&children, &ipc, &logger, 0);
+                   "Symulacja aktywna (SIGUSR1/SIGUSR2 -> zawiadowca pid=%ld, Ctrl+C -> metro pid=%ld).",
+                   (long)children.zawiadowca, (long)getpid());
+        had_error = reap_all_children(&children, &ipc, &logger, 0);
     }
 
     if (ipc_sem_lock(ipc.sem_id, SEM_SHM_MUTEX) == 0) {
@@ -400,5 +583,5 @@ int main(int argc, char *argv[]) {
 
     logger_close(&logger);
     ipc_destroy_all(&ipc);
-    return spawn_failed ? EXIT_FAILURE : EXIT_SUCCESS;
+    return (spawn_failed || had_error) ? EXIT_FAILURE : EXIT_SUCCESS;
 }

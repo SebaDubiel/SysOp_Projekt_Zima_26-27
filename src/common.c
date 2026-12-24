@@ -199,10 +199,17 @@ void metro_print_usage(const char *prog_name) {
     printf("Użycie: %s [opcje]\n", name);
     printf("  -n <1..%d>   liczba pociągów N\n", METRO_MAX_TRAINS);
     printf("  -p <1..%d>  pojemność pociągu P\n", METRO_MAX_CAPACITY_P);
-    printf("  -r <0..P>    liczba miejsc na rowery R\n");
+    printf("  -r <0..P>    liczba miejsc na rowery R\n", METRO_MAX_CAPACITY_P);
     printf("  -t <1..%d> czas między odjazdami T [s]\n", METRO_MAX_TIME_SEC);
     printf("  -m <1..%d> łączna liczba pasażerów\n", METRO_MAX_PASSENGERS);
     printf("  -c <1..%d>  limit jednoczesnych procesów pasażerów\n", METRO_MAX_CONCURRENT);
     printf("  -b <0..100>  procent pasażerów z rowerem\n");
+    printf("  -v <0..1000> promile pasażerów VIP (5 = 0,5%%)\n");
+    printf("  -f <0..%d> auto-SIGUSR1 (wymuszony odjazd) co N s (0 = wyłącz.)\n",
+           METRO_MAX_TIME_SEC);
+    printf("  -d <0..%d> auto-SIGUSR2 (zamknięcie stacji) po N s (0 = wyłącz.)\n",
+           METRO_MAX_TIME_SEC);
+    printf("  -x           nie uruchamiaj generatora pasażerów (tryb testowy)\n");
     printf("  -h           wyświetla tę pomoc\n");
 }
+
