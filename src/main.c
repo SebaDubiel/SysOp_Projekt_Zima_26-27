@@ -472,6 +472,7 @@ int main(int argc, char *argv[]) {
     ipc.shm->station_open = 1;
     ipc.shm->current_train_idx = -1;
     ipc.shm->next_ticket_id = 1;
+    ipc.shm->trains_active = cfg.num_trains;
     for (int i = 0; i < cfg.num_trains; ++i) {
         ipc.shm->trains[i].id = i;
         ipc.shm->trains[i].state = TRAIN_WAITING;

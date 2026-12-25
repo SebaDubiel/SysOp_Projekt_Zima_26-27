@@ -9,12 +9,7 @@
 #include <stddef.h>
 #include <time.h>
 
-static int update_wait_counters(int sem_id, StationShm *shm,
-                                const BoardReqMsg *req, int delta) {
-    if (ipc_sem_lock(sem_id, SEM_SHM_MUTEX) == -1) {
-        return -1;
-    }
-
+static void update_wait_counters_locked(StationShm *shm,const BoardReqMsg *req, int delta) {
     int idx = req->entrance_idx;
     if (idx >= 0 && idx < METRO_NUM_ENTRANCES) {
         shm->entrance_queue[idx] += delta;
@@ -53,12 +48,19 @@ static int update_wait_counters(int sem_id, StationShm *shm,
             shm->vip_waiting_train = 0;
         }
     }
+}
 
+static int update_wait_counters(int sem_id, StationShm *shm, const BoardReqMsg *req, int delta) {
+    if (ipc_sem_lock(sem_id, SEM_SHM_MUTEX) == -1) {
+        return -1;
+    }
+    update_wait_counters_locked(shm, req, delta);
     if (ipc_sem_unlock(sem_id, SEM_SHM_MUTEX) == -1) {
         return -1;
     }
     return 0;
 }
+
 
 const char *boarding_reason_str(int reason) {
     switch (reason) {
@@ -148,8 +150,7 @@ int boarding_recv_request_vip_first(int msg_id, BoardReqMsg *req) {
     return (n >= 0) ? 0 : -1;
 }
 
-int boarding_send_response(int msg_id, pid_t passenger_pid,
-                           const BoardRespMsg *resp) {
+int boarding_send_response(int msg_id, pid_t passenger_pid, const BoardRespMsg *resp) {
     if (msg_id < 0 || passenger_pid <= 0 || resp == NULL) {
         errno = EINVAL;
         return -1;
@@ -160,8 +161,7 @@ int boarding_send_response(int msg_id, pid_t passenger_pid,
     return ipc_msg_send(msg_id, &out, BOARD_RESP_SIZE, 0, 1);
 }
 
-int boarding_choose_entrance(int sem_id, StationShm *shm, int has_bike,
-                             int *out_entrance_idx) {
+int boarding_choose_entrance(int sem_id, StationShm *shm, int has_bike, int *out_entrance_idx) {
     if (sem_id < 0 || shm == NULL || out_entrance_idx == NULL ||
         (has_bike != 0 && has_bike != 1)) {
         errno = EINVAL;
@@ -204,14 +204,50 @@ int boarding_request_train(int msg_id, int sem_id, StationShm *shm,
     BoardReqMsg out = *req;
     out.mtype = req->is_vip ? MSG_BOARD_REQ_VIP : MSG_BOARD_REQ;
 
-    if (update_wait_counters(sem_id, shm, &out, 1) == -1) {
-        return -1;
-    }
+    /* Wysyłka pod SEM_SHM_MUTEX z IPC_NOWAIT zamyka okno wyścigu z ostatnim składem. */
+    for (;;) {
+        if (ipc_sem_lock(sem_id, SEM_SHM_MUTEX) == -1) {
+            return -1;
+        }
 
-    if (ipc_msg_send(msg_id, &out, BOARD_REQ_SIZE, 0, 1) == -1) {
-        int saved_errno = errno;
-        (void)update_wait_counters(sem_id, shm, &out, -1);
-        errno = saved_errno;
+        if (shm->trains_active <= 0) {
+            shm->passengers_rejected += (out.seats_needed == 2) ? 2 : 1;
+            if (ipc_sem_unlock(sem_id, SEM_SHM_MUTEX) == -1 &&
+                errno != EIDRM && errno != EINVAL) {
+                return -1;
+            }
+            resp->mtype = 0;
+            resp->boarded = 0;
+            resp->train_id = -1;
+            resp->reject_reason = BOARD_ERR_CLOSED;
+            return 0;
+        }
+
+        if (ipc_msg_send(msg_id, &out, BOARD_REQ_SIZE, IPC_NOWAIT, 0) == 0) {
+            update_wait_counters_locked(shm, &out, 1);
+            if (ipc_sem_unlock(sem_id, SEM_SHM_MUTEX) == -1) {
+                return -1;
+            }
+            break;
+        }
+
+        int send_errno = errno;
+        if (ipc_sem_unlock(sem_id, SEM_SHM_MUTEX) == -1 &&
+            errno != EIDRM && errno != EINVAL) {
+            return -1;
+        }
+        if (send_errno == EINTR) {
+            errno = EINTR;
+            return -1;
+        }
+        if (send_errno == EAGAIN) {
+            struct timespec ts = { 0, 10000000L }; /* 10 ms bez busy waiting */
+            if (nanosleep(&ts, NULL) == -1 && errno == EINTR) {
+                return -1;
+            }
+            continue;
+        }
+        errno = send_errno;
         return -1;
     }
 
@@ -228,8 +264,7 @@ int boarding_request_train(int msg_id, int sem_id, StationShm *shm,
     return 0;
 }
 
-int boarding_cross_entrance(int sem_id, StationShm *shm, int entrance_idx,
-                            int cross_ms) {
+int boarding_cross_entrance(int sem_id, StationShm *shm, int entrance_idx, int cross_ms) {
     int sem_idx = boarding_entrance_sem_index(entrance_idx);
     if (sem_id < 0 || shm == NULL || sem_idx < 0 || cross_ms < 0) {
         errno = EINVAL;

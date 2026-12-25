@@ -148,6 +148,7 @@ static int acquire_platform(const MetroIpc *ipc, int train_id,
 
             /* Zużyj ewentualny zaległy token wybudzenia, by semafor nie rósł bez limitu. */
             (void)ipc_sem_op(ipc->sem_id, SEM_PLATFORM_READY, -1, IPC_NOWAIT, 0);
+            (void)ipc_sem_op(ipc->sem_id, SEM_TRAIN_DEPART, -1, IPC_NOWAIT, 0);
 
             if (ipc_sem_unlock(ipc->sem_id, SEM_SHM_MUTEX) == -1) {
                 metro_warn("semop(unlock SEM_SHM_MUTEX)");
@@ -192,7 +193,8 @@ static void drain_queue_closed(const MetroIpc *ipc, MetroLogger *logger,
         }
 
         if (ipc_sem_lock(ipc->sem_id, SEM_SHM_MUTEX) == 0) {
-            ipc->shm->passengers_rejected++;
+            int rej_seats = (req.seats_needed == 2) ? 2 : 1;
+            ipc->shm->passengers_rejected += rej_seats;
             (void)ipc_sem_unlock(ipc->sem_id, SEM_SHM_MUTEX);
         }
 
@@ -333,7 +335,7 @@ static void process_board_request(const MetroIpc *ipc, MetroLogger *logger,
     }
 
     if (perm_reject) {
-        ipc->shm->passengers_rejected++;
+        ipc->shm->passengers_rejected += req->seats_needed;
     }
     on_board_now = ipc->shm->passengers_on_board;
     bikes_now = ipc->shm->bikes_on_board;
@@ -457,7 +459,6 @@ int main(int argc, char *argv[]) {
 
     SimConfig cfg = ipc.shm->cfg;
     ipc.shm->trains[train_id].pid = getpid();
-    ipc.shm->trains_active++;
     MetroDirection start_dir = ipc.shm->trains[train_id].direction;
 
     if (ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX) == -1) {
@@ -645,6 +646,7 @@ int main(int argc, char *argv[]) {
 
     timer_stop();
 
+    int is_last_train = 0;
     if (ipc_sem_lock(ipc.sem_id, SEM_SHM_MUTEX) == 0) {
         release_platform_locked(&ipc, train_id);
         ipc.shm->trains[train_id].state = TRAIN_FINISHED;
@@ -653,12 +655,19 @@ int main(int argc, char *argv[]) {
         if (ipc.shm->trains_active > 0) {
             ipc.shm->trains_active--;
         }
+        if (ipc.shm->trains_active == 0) {
+            is_last_train = 1;
+        }
         /* Obudź ewentualnego innego czekającego maszynistę przy zamykaniu. */
         (void)ipc_sem_post(ipc.sem_id, SEM_PLATFORM_READY);
         if (ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX) == -1 &&
             errno != EIDRM && errno != EINVAL) {
             metro_warn("semop(unlock SEM_SHM_MUTEX)");
-        }
+            }
+    }
+
+    if (is_last_train && !signals_stop_requested()) {
+        drain_queue_closed(&ipc, &logger, train_id);
     }
 
     logger_log(&logger, LOG_INFO,
