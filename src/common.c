@@ -6,7 +6,6 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -199,7 +198,7 @@ void metro_print_usage(const char *prog_name) {
     printf("Użycie: %s [opcje]\n", name);
     printf("  -n <1..%d>   liczba pociągów N\n", METRO_MAX_TRAINS);
     printf("  -p <1..%d>  pojemność pociągu P\n", METRO_MAX_CAPACITY_P);
-    printf("  -r <0..P>    liczba miejsc na rowery R\n", METRO_MAX_CAPACITY_P);
+    printf("  -r <0..%d>    liczba miejsc na rowery R\n", METRO_MAX_CAPACITY_P);
     printf("  -t <1..%d> czas między odjazdami T [s]\n", METRO_MAX_TIME_SEC);
     printf("  -m <1..%d> łączna liczba pasażerów\n", METRO_MAX_PASSENGERS);
     printf("  -c <1..%d>  limit jednoczesnych procesów pasażerów\n", METRO_MAX_CONCURRENT);
