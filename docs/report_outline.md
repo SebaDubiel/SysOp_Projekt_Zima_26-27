@@ -14,10 +14,156 @@
 - Uprawnienia obiektów IPC: `0600`.
 - Rejestrowanie zdarzeń do `logs/metro.log` i `logs/kasa_rejestr.log`.
 
-## 3. Kluczowe algorytmy (opis + pseudokod)
-- Cykl życia pasażera i wybór najkrótszego wejścia (`0`/`1` bagaż, `2` rower).
-- Cykl pracy maszynisty (przejęcie peronu, limit `P`/`R`, kursy `A`/`B`, odjazd z timera lub `SIGUSR1`, domykanie po `SIGUSR2`).
-- Zamykanie po rolach w `metro` (zakończenie generatora -> `SIGUSR2` -> wyjście wszystkich składów -> `SIGTERM` do `kasa` i `zawiadowca` -> usunięcie IPC).
+## 3. Opis modułów i kluczowe algorytmy
+
+### 3.1. Mapa modułów projektu
+
+| Moduł / plik | Rola w symulacji |
+|---|---|
+| `src/main.c` (`bin/metro`) | Proces główny: parsowanie i walidacja CLI, utworzenie i inicjalizacja zasobów IPC (w tym `trains_active = cfg.num_trains`), uruchomienie procesów potomnych (`fork`/`execv`), koordynacja zamykania po rolach oraz usunięcie obiektów IPC. |
+| `src/zawiadowca.c` (`bin/zawiadowca`) | Nadzór nad stacją: odmierzanie interwału odjazdu (`ITIMER_REAL` / `setitimer`), oczekiwanie w `sigsuspend()`, bezpośrednie wysyłanie `SIGUSR1` do składu przy peronie oraz obsługa `SIGUSR2` (zamknięcie stacji i rozesłanie sygnału do składów). |
+| `src/kasa.c` (`bin/kasa`) | Proces kasy biletowej: odbiór żądań z `msg_ticket_id`, sprawdzanie warunków sprzedaży i priorytetu VIP, odsyłanie odpowiedzi oraz podsumowanie statystyk (`obsluzono`, `std`, `vip`, `odmowa_zamkn`, `odmowa_dziecko`, `odmowa_dane`). |
+| `src/maszynista.c` (`bin/maszynista`) | Proces składu metra: przejęcie peronu, nieblokujący odbiór `BoardReqMsg` (`IPC_NOWAIT`), kontrola limitów `P`/`R`, odjazd na timer / `SIGUSR1` / `SIGUSR2`, kurs w kierunku `A`/`B` ze zmianą kierunku oraz `drain_queue_closed()` przy domykaniu kolejki. |
+| `src/pasazer.c` (`bin/pasazer`) | Generator oraz proces pracownika pasażera (ponowne uruchomienie samego siebie przez `fork()` + `execv()`, `_exit(127)` przy błędzie): obsługa duetu opiekun + dziecko `< 8` lat (`seats_needed = 2`), wizyta w kasie, wybór wejścia i zlecenie wsiadania (bez bezpośredniego `IPC_NOWAIT` w tym pliku). |
+| `src/boarding.c` | Współdzielona logika wsiadania: walidacja żądania oraz funkcja `boarding_request_train()` (wysyłka `BoardReqMsg` przez `msg_board_id` pod `SEM_SHM_MUTEX` z `IPC_NOWAIT` i blokujące oczekiwanie na `BoardRespMsg`). |
+| `src/passenger.c` | Współdzielony moduł pomocniczy obsługujący dane i logikę pasażera (linkowany do wszystkich 5 plików wykonywalnych). |
+| `src/ticket.c` | Współdzielona logika biletów (m.in. priorytet VIP w `msg_ticket_id`) oraz obsługa rejestru `logs/kasa_rejestr.log` (`open`/`write`/`close` z `METRO_IPC_PERMS`). |
+| `src/ipc.c` | Warstwa System V IPC z uprawnieniami `0600` (`METRO_IPC_PERMS`): `shmget`/`shmat`/`shmdt`/`shmctl`, `semget`/`semop`/`semctl`, `msgget`/`msgsnd`/`msgrcv`/`msgctl`. |
+| `src/signals.c` | Konfiguracja obsługi sygnałów przez `sigaction()` (zamiast `signal()`) oraz pomocnicze oczekiwanie blokujące z `sigsuspend()`. |
+| `src/logger.c` | Zapis zdarzeń do `logs/metro.log` i na `stdout` przez pętle pełnego zapisu `write()` (pliki otwierane z `METRO_IPC_PERMS`). |
+| `src/common.c` | Funkcje wspólne: `ftok(METRO_KEY_FILE, proj_id)`, obsługa błędów (`metro_fatal`, `metro_warn` z `perror()` na `stderr`) oraz wypisywanie błędów walidacji `[BŁĄD]`. |
+| `tools/monitor.cpp` | Niezależny, wyłącznie odczytowy podgląd na żywo stanu stacji w C++17 (`--once`, `--interval`, paski `P`/`R`, kolory ANSI wyłączane poza TTY). |
+| `tests/stress_monitor.c` | Monitor niezmienników `StationShm` co 20 ms w trakcie testów stresowych (limity `P`/`R`/`C`, bilans osób). |
+| `scripts/run_tests.sh`, `scripts/check_submission.sh` | Automatyzacja scenariuszy T1–T6 oraz audyt techniczny przed oddaniem. |
+
+### 3.2. Pseudokody kluczowych algorytmów
+
+#### A. Generator i cykl życia pasażera (`src/pasazer.c` + `src/boarding.c`)
+```text
+procedura GENERATOR(m, C, parametry_losowania):
+    dla każdego kolejnego pasażera (aż do limitu m lub SIGTERM/SIGUSR2):
+        czekaj, aż active_passengers < C
+        utwórz proces przez fork()
+        w potomku:
+            execv(sciezka_do_bin_pasazer, argumenty_pracownika)
+            _exit(127)    // wyłącznie po nieudanym execv()
+    zbieraj zakończone procesy potomne (waitpid)
+
+procedura PASAZER_WORKER(tryb, wiek, has_bike, has_child_u8, is_vip):
+    seats_needed := 2 jeżeli towarzyszy dziecko < 8 lat, w przeciwnym razie 1
+
+    jeżeli (bez biletu) lub (dziecko < 8 lat bez opiekuna):
+        zwiększ licznik odrzuconych (+seats_needed) pod SEM_SHM_MUTEX
+        zakończ proces
+
+    jeżeli nie is_vip:
+        wyślij żądanie biletu do procesu kasa (msg_ticket_id) i odbierz decyzję
+        jeżeli odmowa (stacja zamknięta / dziecko bez opieki / niepoprawne dane):
+            zwiększ licznik odrzuconych (+seats_needed) pod SEM_SHM_MUTEX
+            zakończ proces
+
+    // wybór najkrótszej kolejki wejścia (0/1 = bagaż, 2 = rower)
+    jeżeli has_bike:
+        entry := 2
+    w przeciwnym razie:
+        entry := argmin(entrance_queue[0], entrance_queue[1])
+
+    // wywołanie boarding_request_train() z src/boarding.c
+    // (w samym pasazer.c brak IPC_NOWAIT — atomowa wysyłka pod SEM_SHM_MUTEX siedzi w boarding.c)
+    wyślij BoardReqMsg(MSG_BOARD_REQ_VIP lub MSG_BOARD_REQ, entry, seats_needed, ...)
+    oczekuj blokująco na BoardRespMsg w msg_board_id
+    zakończ proces
+```
+#### B. Cykl pracy maszynisty (`src/maszynista.c`)
+```text
+procedura MASZYNISTA(train_id, dir_init, P, R):
+    kierunek := dir_init
+    dopóki prawda:
+        przejmij peron przez SEM_PLATFORM_READY (wyczyść ewentualny zaległy SEM_TRAIN_DEPART)
+
+        lock(SEM_SHM_MUTEX)
+            jeżeli stacja zamknięta i brak oczekujących pasażerów:
+                zmniejsz trains_active
+                is_last := (trains_active == 0)
+                unlock(SEM_SHM_MUTEX)
+                jeżeli is_last:
+                    wywołaj drain_queue_closed()   // odbiór BoardReqMsg z IPC_NOWAIT
+                zakończ proces
+            ustaw current_train_idx := train_id oraz current_dir := kierunek
+        unlock(SEM_SHM_MUTEX)
+
+        // pętla załadunku: aż do timera, bezpośredniego SIGUSR1 lub SIGUSR2
+        dopóki nie (warunek odjazdu: timer / SIGUSR1 / SIGUSR2):
+            nieblokująco pobierz BoardReqMsg z msg_board_id (IPC_NOWAIT; priorytet VIP)
+            jeżeli brak żądania: kontynuuj sprawdzanie warunku odjazdu
+            lock(SEM_SHM_MUTEX)
+                sprawdź ważność biletu oraz limity (osoby + seats_needed <= P, rowery + bike <= R)
+                jeżeli pasażer się mieści:
+                    wpuść przez wejście (0/1/2) i zaktualizuj liczniki składu (+seats_needed)
+                    zwróć BoardRespMsg(boarded = 1)
+                w przeciwnym razie:
+                    zwróć odpowiedni kod odmowy
+                    jeżeli odrzucenie trwałe:
+                        passengers_rejected += seats_needed
+            unlock(SEM_SHM_MUTEX)
+
+        zwolnij peron (SEM_PLATFORM_READY)
+        jeżeli (liczba pasażerów > 0) lub (wykonano kurs):
+            t_i := wylosuj czas kursu (osobny zakres dla kierunku A i B)
+            wykonaj nanosleep(t_i)
+            zaktualizuj passengers_delivered (+liczba osób w składzie)
+            zmień kierunek (A -> B lub B -> A)
+
+        jeżeli stacja zamknięta:
+            lock(SEM_SHM_MUTEX)
+                zwolnij peron (jeżeli zajęty), ustaw stan TRAIN_FINISHED
+                zmniejsz trains_active
+                is_last := (trains_active == 0)
+                obudź ewentualny czekający skład (SEM_PLATFORM_READY)
+            unlock(SEM_SHM_MUTEX)
+            jeżeli is_last:
+                wywołaj drain_queue_closed()       // nieblokujące opróżnienie kolejki z IPC_NOWAIT
+            zakończ proces
+```
+#### C. Zawiadowca i bezpośrednie sygnały (`src/zawiadowca.c`)
+```text
+procedura ZAWIADOWCA():
+    zainstaluj handlery sigaction() dla SIGALRM, SIGUSR1, SIGUSR2, SIGTERM
+    uruchom timer cykliczny setitimer(ITIMER_REAL) na interwał T
+
+    dopóki nie otrzymano SIGTERM:
+        czekaj blokująco przez sigsuspend() na kolejny sygnał
+
+        jeżeli SIGALRM lub SIGUSR1:
+            odczytaj PID maszynisty aktualnie stojącego przy peronie (pod SEM_SHM_MUTEX)
+            jeżeli jest aktywny skład przy peronie:
+                wyślij kill(pid_maszynisty, SIGUSR1)   // bezpośredni sygnał odjazdu
+
+        jeżeli SIGUSR2 i stacja jeszcze otwarta:
+            lock(SEM_SHM_MUTEX)
+                ustaw station_open := 0
+            unlock(SEM_SHM_MUTEX)
+            roześlij SIGUSR2 do wszystkich aktywnych składów (kill)
+            zatrzymaj timer odjazdów
+```
+#### D. Zamykanie po rolach w procesie głównym (`src/main.c`)
+```text
+procedura METRO_MAIN(argv):
+    zwaliduj flagi CLI (błąd -> komunikat [BŁĄD] na stderr i wyjście != 0)
+    utwórz zasoby IPC (prawa 0600) i wyzeruj StationShm
+    ustaw trains_active := cfg.num_trains    // zapobiega wyścigowi startowemu
+    uruchom procesy potomne (fork + execv): zawiadowca, kasa, maszyniści (N), generator (pasazer)
+
+    czekaj (waitpid) na zakończenie generatora pasażerów
+    wyślij SIGUSR2 do zawiadowcy             // zamknięcie stacji dla nowych wejść
+
+    czekaj (waitpid) na zakończenie wszystkich procesów maszynistów
+    wyślij SIGTERM do procesów kasy i zawiadowcy
+    czekaj (waitpid) na zakończenie kasy i zawiadowcy
+
+    zamknij logi, odłącz pamięć (shmdt) i usuń obiekty IPC (shmctl, semctl, msgctl)
+    sprawdź bilans: spawned == delivered + rejected
+```
 
 ## 4. Napotkane problemy i wprowadzone poprawki
 1. **Wyścig startowy (`trains_active == 0`)** — wczesny pasażer mógł uznać stację za zamkniętą przed inkrementacją licznika przez maszynistę; rozwiązano przez ustawienie `trains_active = cfg.num_trains` w `src/main.c` przed uruchomieniem potomków.
