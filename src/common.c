@@ -2,6 +2,12 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+/**
+ * @file common.c
+ * @brief Funkcje wspólne: raportowanie błędów (errno/perror), klucze ftok(),
+ *        konfiguracja domyślna oraz walidacja parametrów CLI.
+ */
+
 #include "common.h"
 
 #include <ctype.h>
@@ -10,6 +16,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+/**
+ * Wypisuje błąd krytyczny na stderr (z użyciem perror(), gdy errno != 0)
+ * i przerywa bieżący proces kodem EXIT_FAILURE.
+ * Zapisuje errno na wejściu, aby fprintf() nie nadpisał kodu błędu systemowego.
+ */
 void metro_fatal(const char *ctx) {
     int saved_errno = errno;
     const char *label = (ctx != NULL) ? ctx : "błąd krytyczny";
@@ -24,6 +35,10 @@ void metro_fatal(const char *ctx) {
     exit(EXIT_FAILURE);
 }
 
+/**
+ * Wypisuje ostrzeżenie na stderr (z użyciem perror(), gdy errno != 0)
+ * bez kończenia procesu. Chroni wartość errno przed nadpisaniem przez fprintf().
+ */
 void metro_warn(const char *ctx) {
     int saved_errno = errno;
     const char *label = (ctx != NULL) ? ctx : "ostrzeżenie";
@@ -37,6 +52,10 @@ void metro_warn(const char *ctx) {
     }
 }
 
+/**
+ * Wypisuje sformatowany komunikat błędu logicznego / walidacji na stderr
+ * z prefiksem "[BŁĄD] ".
+ */
 void metro_error_msg(const char *fmt, ...) {
     va_list args;
     fprintf(stderr, "[BŁĄD] ");
@@ -46,6 +65,10 @@ void metro_error_msg(const char *fmt, ...) {
     fprintf(stderr, "\n");
 }
 
+/**
+ * Tworzy klucz System V IPC za pomocą ftok(METRO_KEY_FILE, proj_id).
+ * W przypadku błędu kończy proces przez metro_fatal().
+ */
 key_t metro_make_key(int proj_id) {
     errno = 0;
     key_t key = ftok(METRO_KEY_FILE, proj_id);
@@ -55,6 +78,10 @@ key_t metro_make_key(int proj_id) {
     return key;
 }
 
+/**
+ * Uzupełnia strukturę SimConfig wartościami domyślnymi.
+ * Kierunki A i B mają celowo różne przedziały czasów kursu (T_i).
+ */
 void metro_config_defaults(SimConfig *cfg) {
     if (cfg == NULL) {
         return;
@@ -76,10 +103,18 @@ void metro_config_defaults(SimConfig *cfg) {
     cfg->vip_permille = METRO_VIP_PERMILLE;
 }
 
+/**
+ * Zwraca tekstową etykietę kierunku pociągu ("A" albo "B").
+ */
 const char *metro_dir_str(MetroDirection dir) {
     return (dir == DIR_A) ? "A" : "B";
 }
 
+/**
+ * Ściśle parsuje liczbę całkowitą w podstawie 10 i sprawdza zakres [min_val..max_val].
+ * Odrzuca NULL, pusty ciąg, białe znaki z przodu, znaki niebędące cyframi na końcu
+ * oraz przepełnienie zakresu (ERANGE). Zwraca 0 przy sukcesie lub -1 przy błędzie.
+ */
 int metro_parse_int(const char *str, int min_val, int max_val, int *out) {
     if (str == NULL || out == NULL || str[0] == '\0' || isspace((unsigned char)str[0])) {
         return -1;
@@ -100,6 +135,11 @@ int metro_parse_int(const char *str, int min_val, int max_val, int *out) {
     return 0;
 }
 
+/**
+ * Waliduje spójność i zakresy wszystkich parametrów symulacji (m.in. R <= P,
+ * poprawność przedziałów min <= max, limity procentowe i promilowe).
+ * Przy pierwszym naruszeniu wypisuje przyczynę na stderr i zwraca -1.
+ */
 int metro_validate_config(const SimConfig *cfg) {
     if (cfg == NULL) {
         metro_error_msg("Brak struktury konfiguracyjnej (NULL).");
@@ -172,6 +212,9 @@ int metro_validate_config(const SimConfig *cfg) {
     return 0;
 }
 
+/**
+ * Wypisuje bieżącą konfigurację symulacji na stdout w czytelnym bloku.
+ */
 void metro_print_config(const SimConfig *cfg) {
     if (cfg == NULL) {
         return;
@@ -193,6 +236,9 @@ void metro_print_config(const SimConfig *cfg) {
     printf("====================================\n");
 }
 
+/**
+ * Wypisuje instrukcję użycia programu wraz z dopuszczalnymi zakresami flag CLI.
+ */
 void metro_print_usage(const char *prog_name) {
     const char *name = (prog_name != NULL) ? prog_name : "./metro";
     printf("Użycie: %s [opcje]\n", name);
@@ -211,4 +257,3 @@ void metro_print_usage(const char *prog_name) {
     printf("  -x           nie uruchamiaj generatora pasażerów (tryb testowy)\n");
     printf("  -h           wyświetla tę pomoc\n");
 }
-
