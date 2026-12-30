@@ -2,6 +2,13 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+/**
+ * @file main.c
+ * @brief Proces główny symulacji (bin/metro): parsowanie i walidacja CLI,
+ *        inicjalizacja IPC (w tym trains_active przed fork()), uruchamianie
+ *        procesów potomnych oraz koordynacja zamykania po rolach i sprzątania.
+ */
+
 #include "common.h"
 #include "ipc.h"
 #include "logger.h"
@@ -18,6 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/** Role procesów potomnych zarządzanych przez bin/metro. */
 typedef enum {
     ROLE_UNKNOWN = 0,
     ROLE_ZAWIADOWCA,
@@ -26,12 +34,14 @@ typedef enum {
     ROLE_MASZYNISTA
 } ChildRole;
 
+/** Opcje uruchomieniowe przekazywane do sterowania i trybu testowego. */
 typedef struct {
     int force_depart_sec;
     int close_after_sec;
     int no_passengers;
 } MetroRunOptions;
 
+/** Rejestr PID-ów uruchomionych procesów potomnych (-1 = brak / zakończony). */
 typedef struct {
     pid_t zawiadowca;
     pid_t kasa;
@@ -40,6 +50,7 @@ typedef struct {
     int maszynisci_count;
 } ChildPids;
 
+/** Zeruje rejestr PID-ów wszystkich potomków do wartości -1. */
 static void children_reset(ChildPids *children) {
     children->zawiadowca = -1;
     children->kasa = -1;
@@ -50,6 +61,7 @@ static void children_reset(ChildPids *children) {
     }
 }
 
+/** Zlicza nadal działające procesy maszynistów. */
 static int maszynisci_active_count(const ChildPids *children) {
     int count = 0;
     for (int i = 0; i < children->maszynisci_count; ++i) {
@@ -60,6 +72,7 @@ static int maszynisci_active_count(const ChildPids *children) {
     return count;
 }
 
+/** Zlicza wszystkie nadal aktywne procesy potomne (maszyniści + pozostałe role). */
 static int children_active_count(const ChildPids *children) {
     int count = maszynisci_active_count(children);
     if (children->zawiadowca > 0) {
@@ -74,6 +87,7 @@ static int children_active_count(const ChildPids *children) {
     return count;
 }
 
+/** Wysyła SIGTERM do procesu potomnego, jeśli PID > 0; ignoruje ESRCH. */
 static void kill_child_if_alive(pid_t pid) {
     if (pid <= 0) {
         return;
@@ -84,6 +98,7 @@ static void kill_child_if_alive(pid_t pid) {
     }
 }
 
+/** Wysyła SIGTERM do wszystkich zarejestrowanych, aktywnych procesów potomnych. */
 static void terminate_children(const ChildPids *children) {
     kill_child_if_alive(children->pasazer);
     kill_child_if_alive(children->zawiadowca);
@@ -93,6 +108,10 @@ static void terminate_children(const ChildPids *children) {
     }
 }
 
+/**
+ * Usuwa PID z rejestru po jego odebraniu w waitpid(), zapisuje etykietę do logu
+ * i zwraca odpowiadającą rolę procesu.
+ */
 static ChildRole clear_child_pid(ChildPids *children, pid_t pid,
                                  char *label, size_t label_size) {
     if (children->zawiadowca == pid) {
@@ -121,6 +140,10 @@ static ChildRole clear_child_pid(ChildPids *children, pid_t pid,
     return ROLE_UNKNOWN;
 }
 
+/**
+ * Buduje ścieżkę do programu potomnego w tym samym katalogu co argv[0]
+ * (lub w katalogu "bin/", gdy argv[0] nie zawiera separatora '/').
+ */
 static int build_bin_path(const char *argv0, const char *name,
                           char *out, size_t out_size) {
     const char *slash = (argv0 != NULL) ? strrchr(argv0, '/') : NULL;
@@ -144,6 +167,11 @@ static int build_bin_path(const char *argv0, const char *name,
     return (n >= 0 && (size_t)n < out_size) ? 0 : -1;
 }
 
+/**
+ * Uruchamia proces potomny przez fork() + execv().
+ * Przed fork() opróżnia bufory stdio (fflush(NULL)), aby uniknąć duplikacji wyjścia.
+ * Przy błędzie execv() potomek kończy się przez _exit(127) bez opróżniania buforów rodzica.
+ */
 static pid_t spawn_child(const char *bin_path, char *const argv[],
                          MetroLogger *logger, const char *label) {
     fflush(NULL);
@@ -168,6 +196,7 @@ static pid_t spawn_child(const char *bin_path, char *const argv[],
     return pid;
 }
 
+/** Ustawia simulation_running = 0 w pamięci dzielonej pod SEM_SHM_MUTEX. */
 static void mark_simulation_stopped(MetroIpc *ipc) {
     if (ipc_sem_lock(ipc->sem_id, SEM_SHM_MUTEX) == 0) {
         ipc->shm->simulation_running = 0;
@@ -178,6 +207,7 @@ static void mark_simulation_stopped(MetroIpc *ipc) {
     }
 }
 
+/** Odczytuje bezpiecznie spod SEM_SHM_MUTEX, czy stacja została już zamknięta. */
 static int is_station_closed(MetroIpc *ipc) {
     int closed = 0;
     if (ipc_sem_lock(ipc->sem_id, SEM_SHM_MUTEX) == 0) {
@@ -190,6 +220,12 @@ static int is_station_closed(MetroIpc *ipc) {
     return closed;
 }
 
+/**
+ * Inicjuje łagodne zamknięcie stacji po zakończeniu generatora pasażerów:
+ * ustawia station_open = 0 w SHM i wysyła SIGUSR2 do zawiadowcy.
+ * Jeśli zawiadowca nie zdążył opublikować PID lub już wyszedł (ESRCH),
+ * przekazuje SIGUSR2 bezpośrednio do aktywnych maszynistów.
+ */
 static void trigger_graceful_close(const ChildPids *children, MetroIpc *ipc,
                                    MetroLogger *logger) {
     pid_t zaw_pid = -1;
@@ -242,6 +278,26 @@ static void trigger_graceful_close(const ChildPids *children, MetroIpc *ipc,
     }
 }
 
+/**
+ * Zbiera wszystkie procesy potomne i koordynuje zamykanie po rolach.
+ * Zwraca 1, jeśli wystąpiło nieoczekiwane zakończenie lub błąd waitpid(), inaczej 0.
+ *
+ * Pseudokod:
+ *   dopóki istnieją aktywne procesy potomne:
+ *       jeśli !stop_sent i nadszedł SIGINT/SIGTERM:
+ *           stop_sent := 1; zatrzymaj symulację i wyślij SIGTERM wszystkim potomkom
+ *       pid := waitpid(-1, &status, 0)   // przy EINTR kontynuuj, przy ECHILD wyjdź
+ *       role := usuń pid z rejestru i zaloguj kod/sygnał wyjścia
+ *       jeśli stop_sent: kontynuuj zbieranie
+ *       jeśli role == GENERATOR i kod == 0:
+ *           zamknij stację łagodnie (SIGUSR2 -> zawiadowca / fallback -> składy)
+ *       w przeciwnym razie jeśli role == MASZYNISTA i kod == 0 i stacja zamknięta:
+ *           kontynuuj oczekiwanie na pozostałe składy
+ *       w przeciwnym razie (awaria lub przedwczesne wyjście):
+ *           stop_sent := 1; had_unexpected_error := 1; wyślij SIGTERM pozostałym
+ *       jeśli generator zakończony i brak aktywnych maszynistów:
+ *           stop_sent := 1; wyślij SIGTERM do kasy i zawiadowcy
+ */
 static int reap_all_children(ChildPids *children, MetroIpc *ipc,
                              MetroLogger *logger, int initial_stop_sent) {
     int stop_sent = initial_stop_sent;
@@ -324,6 +380,9 @@ static int reap_all_children(ChildPids *children, MetroIpc *ipc,
 }
 
 /**
+ * Parsuje opcje CLI za pomocą getopt() ze ścisłą walidacją liczb całkowitych.
+ * Zakres zależny (R <= P) weryfikowany jest później w metro_validate_config(),
+ * dzięki czemu kolejność flag -r i -p nie ma znaczenia.
  * Zwraca: 0 = OK, 1 = wyświetlono pomoc (-h), -1 = błąd argumentów.
  */
 static int parse_cli_args(int argc, char *argv[], SimConfig *cfg,
@@ -430,6 +489,15 @@ static int parse_cli_args(int argc, char *argv[], SimConfig *cfg,
     return 0;
 }
 
+/**
+ * Punkt wejścia procesu nadzorującego symulację (bin/metro):
+ * 1. Parsuje i waliduje parametry CLI oraz instaluje handlery SIGINT/SIGTERM.
+ * 2. Tworzy zasoby IPC (prawa METRO_IPC_PERMS) i inicjuje StationShm;
+ *    ustawia trains_active = cfg.num_trains przed fork(), eliminując wyścig startowy.
+ * 3. Uruchamia: zawiadowca -> kasa -> maszynista #0..N-1 -> generator (opcjonalnie).
+ * 4. W pętli reap_all_children() koordynuje zamykanie po rolach lub awarię.
+ * 5. Zapisuje podsumowanie, zamyka logger i usuwa wszystkie obiekty IPC.
+ */
 int main(int argc, char *argv[]) {
     SimConfig cfg;
     MetroRunOptions run_opts;
@@ -472,6 +540,7 @@ int main(int argc, char *argv[]) {
     ipc.shm->station_open = 1;
     ipc.shm->current_train_idx = -1;
     ipc.shm->next_ticket_id = 1;
+    /* Inicjalizacja z góry przed fork() eliminuje wyścig startowy (trains_active == 0). */
     ipc.shm->trains_active = cfg.num_trains;
     for (int i = 0; i < cfg.num_trains; ++i) {
         ipc.shm->trains[i].id = i;

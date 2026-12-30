@@ -2,6 +2,16 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+/**
+ * @file zawiadowca.c
+ * @brief Proces zawiadowcy stacji (bin/zawiadowca): obsługa sygnałów SIGUSR1
+ *        (wymuszony odjazd składu przy peronie) i SIGUSR2 (zamknięcie stacji)
+ *        oraz opcjonalnego 1-sekundowego timera ITIMER_REAL dla opcji -f i -d.
+ *
+ * Oczekiwanie w pętli głównej odbywa się blokująco przez sigsuspend()
+ * (brak aktywnego czekania i brak wyścigu utraty sygnału — lost wakeup).
+ */
+
 #include "common.h"
 #include "ipc.h"
 #include "logger.h"
@@ -15,30 +25,36 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+/** Parametry automatycznego sterowania sygnałami. */
 typedef struct {
     int force_interval_sec; /**< 0 = wyłączony; >0 = auto-SIGUSR1 co N s */
     int close_delay_sec;    /**< 0 = wyłączony; >0 = auto-SIGUSR2 po N s */
 } DispatcherOpts;
 
+/* Flagi ustawiane wyłącznie w handlerach sygnałów (async-signal-safe). */
 static volatile sig_atomic_t g_req_force_depart = 0;
 static volatile sig_atomic_t g_req_close_station = 0;
 static volatile sig_atomic_t g_alarm_tick = 0;
 
+/** Handler SIGUSR1: zgłasza żądanie wymuszonego odjazdu. */
 static void handle_force_depart_sig(int signum) {
     (void)signum;
     g_req_force_depart = 1;
 }
 
+/** Handler SIGUSR2: zgłasza żądanie zamknięcia stacji. */
 static void handle_close_station_sig(int signum) {
     (void)signum;
     g_req_close_station = 1;
 }
 
+/** Handler SIGALRM: oznacza upływ kolejnej 1 s (tik dla opcji -f / -d). */
 static void handle_alarm_tick(int signum) {
     (void)signum;
     g_alarm_tick = 1;
 }
 
+/** Uruchamia cykliczny timer ITIMER_REAL generujący SIGALRM co 1 sekundę. */
 static void timer_start_periodic(void) {
     struct itimerval itv;
     itv.it_value.tv_sec = 1;
@@ -51,6 +67,7 @@ static void timer_start_periodic(void) {
     }
 }
 
+/** Zatrzymuje timer ITIMER_REAL (wyzerowanie it_value i it_interval). */
 static void timer_stop(void) {
     struct itimerval itv;
     itv.it_value.tv_sec = 0;
@@ -63,6 +80,7 @@ static void timer_stop(void) {
     }
 }
 
+/** Wypisuje sposób użycia procesu zawiadowcy. */
 static void print_usage(const char *prog) {
     printf("Użycie: %s [opcje]\n", (prog != NULL) ? prog : "./bin/zawiadowca");
     printf("  -f <0..%d>  interwał auto-SIGUSR1 w sekundach (0 = wyłączony)\n",
@@ -72,7 +90,7 @@ static void print_usage(const char *prog) {
     printf("  -h           wyświetla tę pomoc\n");
 }
 
-/** Zwraca: 0 = OK, 1 = pomoc (-h), -1 = błąd argumentów. */
+/** Parsuje argumenty -f, -d, -h. Zwraca: 0 = OK, 1 = pomoc (-h), -1 = błąd argumentów. */
 static int parse_args(int argc, char *argv[], DispatcherOpts *opts) {
     opts->force_interval_sec = 0;
     opts->close_delay_sec = 0;
@@ -117,6 +135,7 @@ static int parse_args(int argc, char *argv[], DispatcherOpts *opts) {
     return 0;
 }
 
+/** Odczytuje spod SEM_SHM_MUTEX bieżący stan otwarcia stacji (1 = otwarta). */
 static int is_station_open(const MetroIpc *ipc) {
     int open = 0;
     if (ipc_sem_lock(ipc->sem_id, SEM_SHM_MUTEX) == 0) {
@@ -129,6 +148,14 @@ static int is_station_open(const MetroIpc *ipc) {
     return open;
 }
 
+/**
+ * Wymusza odjazd składu aktualnie przyjmującego pasażerów przy peronie (TRAIN_BOARDING)
+ * przez bezpośrednie wysłanie kill(target_pid, SIGUSR1).
+ *
+ * Dla auto-SIGUSR1 (only_if_non_empty != 0) pomija pusty skład (0/P).
+ * Ustawia flagę force_depart = 1 pod muteksem przed wysłaniem sygnału; w razie błędu
+ * kill() cofa flagę do 0.
+ */
 static void dispatch_force_depart(const MetroIpc *ipc, MetroLogger *logger,
                                   int only_if_non_empty) {
     pid_t target_pid = -1;
@@ -205,6 +232,11 @@ static void dispatch_force_depart(const MetroIpc *ipc, MetroLogger *logger,
                target_id, (long)target_pid, on_board, cap_p);
 }
 
+/**
+ * Zamyka stację w pamięci dzielonej (station_open = 0, force_depart = 0),
+ * zbiera PID-y niezakończonych składów pod SEM_SHM_MUTEX, a następnie
+ * (już poza sekcją krytyczną) rozsyła do nich SIGUSR2.
+ */
 static void dispatch_close_station(const MetroIpc *ipc, MetroLogger *logger) {
     pid_t train_pids[METRO_MAX_TRAINS];
     int train_count = 0;
@@ -258,6 +290,28 @@ static void dispatch_close_station(const MetroIpc *ipc, MetroLogger *logger) {
     }
 }
 
+/**
+ * Punkt wejścia procesu zawiadowcy.
+ *
+ * Pseudokod głównej pętli zdarzeń (sigsuspend):
+ *   zainstaluj handlery (SIGINT, SIGTERM, SIGUSR1, SIGUSR2, SIGALRM) bez SA_RESTART
+ *   dołącz do IPC i opublikuj pid_zawiadowca w StationShm
+ *   zablokuj wymienione 5 sygnałów przez sigprocmask(SIG_BLOCK)
+ *   jeśli -f > 0 lub -d > 0: uruchom timer 1-sekundowy ITIMER_REAL
+ *   dopóki nie otrzymano SIGINT/SIGTERM:
+ *       pobierz i wyzeruj flagi: do_close, do_force, do_tick
+ *       jeśli wszystkie == 0:
+ *           sigsuspend(wait_set)   // atomowe odblokowanie i sen w jądrze
+ *           kontynuuj
+ *       jeśli do_close (priorytet): zatrzymaj timer, dispatch_close_station(), kontynuuj
+ *       jeśli do_force: dispatch_force_depart(only_if_non_empty = 0)
+ *       jeśli do_tick i !close_sent:
+ *           sprawdź station_open; zwiększ elapsed_sec
+ *           jeśli upłynął close_delay_sec: zatrzymaj timer i dispatch_close_station()
+ *           w przeciwnym razie jeśli elapsed_sec % force_interval_sec == 0:
+ *               dispatch_force_depart(only_if_non_empty = 1)
+ *   zatrzymaj timer (jeśli aktywny), przywróć maskę sygnałów, odłącz IPC
+ */
 int main(int argc, char *argv[]) {
     DispatcherOpts opts;
     int parse_rc = parse_args(argc, argv, &opts);
