@@ -2,6 +2,14 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+/**
+ * @file maszynista.c
+ * @brief Proces składu metra (bin/maszynista): przejmowanie peronu, obsługa
+ *        pętli załadunku z priorytetem VIP i limitami P/R, odmierzanie postoju T
+ *        (ITIMER_REAL), czekanie na opróżnienie wejść (SEM_TRAIN_DEPART), kursy
+ *        A/B ze zmianą kierunku oraz domykanie kolejki (drain_queue_closed()).
+ */
+
 #include "boarding.h"
 #include "common.h"
 #include "ipc.h"
@@ -16,25 +24,33 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Flagi ustawiane wyłącznie w handlerach sygnałów (async-signal-safe). */
 static volatile sig_atomic_t g_depart_alarm = 0;
 static volatile sig_atomic_t g_force_depart = 0;
 static volatile sig_atomic_t g_close_station = 0;
 
+/** Handler SIGALRM: oznacza upływ czasu postoju T na peronie. */
 static void handle_depart_alarm(int signum) {
     (void)signum;
     g_depart_alarm = 1;
 }
 
+/** Handler SIGUSR1: zgłasza żądanie wymuszonego odjazdu od zawiadowcy. */
 static void handle_force_depart(int signum) {
     (void)signum;
     g_force_depart = 1;
 }
 
+/** Handler SIGUSR2: zgłasza zamknięcie stacji. */
 static void handle_close_station(int signum) {
     (void)signum;
     g_close_station = 1;
 }
 
+/**
+ * Uruchamia timer postoju ITIMER_REAL na depart_sec sekund (minimum 1 s).
+ * Interwał powtórki 0.5 s zabezpiecza przed utratą alarmu tuż przed msgrcv().
+ */
 static void timer_start_depart(int depart_sec) {
     struct itimerval itv;
     int sec = (depart_sec >= 1) ? depart_sec : 1;
@@ -50,6 +66,7 @@ static void timer_start_depart(int depart_sec) {
     }
 }
 
+/** Zatrzymuje timer postoju ITIMER_REAL. */
 static void timer_stop(void) {
     struct itimerval itv;
     itv.it_value.tv_sec = 0;
@@ -62,6 +79,10 @@ static void timer_stop(void) {
     }
 }
 
+/**
+ * Losuje czas przejazdu T_i (w sekundach) z zakresu właściwego dla kierunku A lub B.
+ * Korzysta z reentrantnej funkcji rand_r() na indywidualnym ziarnie składu.
+ */
 static int random_trip_sec(unsigned int *seed, const SimConfig *cfg,
                            MetroDirection dir) {
     int min_s = (dir == DIR_A) ? cfg->trip_a_min_sec : cfg->trip_b_min_sec;
@@ -77,6 +98,10 @@ static int random_trip_sec(unsigned int *seed, const SimConfig *cfg,
     return min_s + (int)(rand_r(seed) % span);
 }
 
+/**
+ * Realizuje czas trwania kursu przez nanosleep() z wznawianiem po EINTR.
+ * Sygnał SIGUSR1 w trasie jest ignorowany; SIGUSR2 pozostaje w g_close_station.
+ */
 static void sleep_trip_sec(int seconds) {
     if (seconds <= 0) {
         return;
@@ -98,6 +123,11 @@ static void sleep_trip_sec(int seconds) {
     }
 }
 
+/**
+ * Zwalnia peron, jeżeli jest aktualnie zajęty przez skład train_id, i budzi
+ * kolejny czekający skład przez SEM_PLATFORM_READY.
+ * Wymaga wcześniejszego zajęcia SEM_SHM_MUTEX przez wywołującego.
+ */
 static void release_platform_locked(const MetroIpc *ipc, int train_id) {
     if (ipc->shm->current_train_idx == train_id) {
         ipc->shm->current_train_idx = -1;
@@ -111,6 +141,10 @@ static void release_platform_locked(const MetroIpc *ipc, int train_id) {
 }
 
 /**
+ * Przejmuje peron w sposób wyłączny (bez busy waiting).
+ * Przed oddaniem sterowania do pętli załadunku zużywa nieblokująco (IPC_NOWAIT)
+ * zaległe żetony SEM_PLATFORM_READY i SEM_TRAIN_DEPART.
+ *
  * Zwraca: 1 gdy przejęto peron, 0 gdy kończymy (stacja zamknięta lub stop),
  *        -1 przy błędzie IPC.
  */
@@ -179,6 +213,18 @@ static int acquire_platform(const MetroIpc *ipc, int train_id,
     return 0;
 }
 
+/**
+ * Nieblokująco (IPC_NOWAIT) opróżnia kolejkę msg_board_id po zamknięciu stacji,
+ * priorytetyzując typy <= MSG_BOARD_REQ_VIP.
+ *
+ * Pseudokod:
+ *   dopóki nie otrzymano SIGINT/SIGTERM:
+ *       n := msgrcv(msg_board_id, -MSG_BOARD_REQ_VIP, IPC_NOWAIT)
+ *       jeśli n < 0: zakończ pętlę (ENOMSG / EIDRM / EINVAL lub ostrzeżenie)
+ *       pod SEM_SHM_MUTEX: passengers_rejected += (seats_needed == 2 ? 2 : 1)
+ *       jeśli passenger_pid > 0: wyślij BoardRespMsg(boarded=0, BOARD_ERR_CLOSED)
+ *       zaloguj odrzucenie po zamknięciu stacji
+ */
 static void drain_queue_closed(const MetroIpc *ipc, MetroLogger *logger,
                                int train_id) {
     BoardReqMsg req;
@@ -218,6 +264,11 @@ static void drain_queue_closed(const MetroIpc *ipc, MetroLogger *logger,
     }
 }
 
+/**
+ * Cofa zmiany w licznikach SHM i zajętości wejścia, jeśli po zaakceptowaniu
+ * pasażera wysyłka BoardRespMsg nie powiodła się.
+ * Gdy skład jest w stanie TRAIN_DEPARTING i wejścia opustoszały, budzi SEM_TRAIN_DEPART.
+ */
 static void rollback_accepted_passenger(const MetroIpc *ipc, int train_id,
                                         const BoardReqMsg *req) {
     int should_wake = 0;
@@ -256,6 +307,13 @@ static void rollback_accepted_passenger(const MetroIpc *ipc, int train_id,
     }
 }
 
+/**
+ * Rozpatruje pojedyncze żądanie wsiadania BoardReqMsg pod SEM_SHM_MUTEX.
+ * - Odmowy trwałe (closed, brak biletu, błędny pakiet) zwiększają passengers_rejected.
+ * - Odmowy tymczasowe (odjazd, zły kierunek, brak miejsca P/R) nie zwiększają
+ *   licznika odrzuceń, dzięki czemu pasażer może ponowić próbę na kolejnym składzie.
+ * - Po akceptacji aktualizuje liczniki składu i wejścia; błąd msgsnd() wywołuje rollback.
+ */
 static void process_board_request(const MetroIpc *ipc, MetroLogger *logger,
                                   int train_id, MetroDirection train_dir,
                                   const BoardReqMsg *req) {
@@ -372,6 +430,10 @@ static void process_board_request(const MetroIpc *ipc, MetroLogger *logger,
     }
 }
 
+/**
+ * Czeka na zakończenie przejścia pasażerów będących jeszcze w progach wejść 0..2.
+ * Blokuje się na SEM_TRAIN_DEPART; przy EINTR ponownie sumuje entrances_busy[].
+ */
 static void wait_entrances_clear(const MetroIpc *ipc, MetroLogger *logger,
                                  int train_id, int busy_sum) {
     if (busy_sum <= 0 || signals_stop_requested()) {
@@ -407,6 +469,31 @@ static void wait_entrances_clear(const MetroIpc *ipc, MetroLogger *logger,
     }
 }
 
+/**
+ * Punkt wejścia procesu maszynisty (bin/maszynista <train_id>).
+ *
+ * Pseudokod głównej pętli składu:
+ *   waliduj train_id; zainstaluj handlery SIGINT/SIGTERM/SIGALRM/SIGUSR1/SIGUSR2
+ *   podłącz IPC i logger; opublikuj PID składu w StationShm
+ *   dopóki nie otrzymano SIGINT/SIGTERM:
+ *       acquire_platform() -> jeśli zamknięto, wywołaj drain_queue_closed() i przerwij
+ *       wyzeruj g_depart_alarm/g_force_depart; uruchom timer T (ITIMER_REAL)
+ *       // Pętla załadunku:
+ *       dopóki !SIGUSR2 && !SIGUSR1 && !g_depart_alarm && !stop:
+ *           odbierz żądanie priorytetem VIP (boarding_recv_request_vip_first)
+ *           jeśli EINTR: kontynuuj (ponownie sprawdź warunki odjazdu)
+ *           process_board_request() (limity P/R, kierunek, bilet)
+ *       zatrzymaj timer; ustaw stan TRAIN_DEPARTING; poczekaj na puste wejścia (SEM_TRAIN_DEPART)
+ *       jeśli stacja zamknięta i 0 osób na pokładzie:
+ *           zwolnij peron; drain_queue_closed(); przerwij bez kursu
+ *       ustaw TRAIN_IN_TRANSIT i zwolnij peron (kolejny skład może podjechać)
+ *       wykonaj kurs nanosleep(random_trip_sec(A lub B))
+ *       dolicz dostarczonych pasażerów, odwróć kierunek (A <-> B)
+ *       jeśli stacja zamknięta: drain_queue_closed(); przerwij
+ *   cleanup: zatrzymaj timer, zwolnij peron, ustaw TRAIN_FINISHED,
+ *            zmniejsz trains_active, obudź SEM_PLATFORM_READY;
+ *            jeśli trains_active == 0 -> drain_queue_closed()
+ */
 int main(int argc, char *argv[]) {
     if (argc != 2) {
         metro_error_msg("Użycie wewnętrzne: %s <train_id>",
@@ -551,7 +638,7 @@ int main(int argc, char *argv[]) {
             }
             ipc.shm->trains[train_id].state = TRAIN_DEPARTING;
             ipc.shm->force_depart = 0;
-            for (int i = 0; i < METRO_NUM_ENTRANCES; ++i){
+            for (int i = 0; i < METRO_NUM_ENTRANCES; ++i) {
                 busy_sum += ipc.shm->entrances_busy[i];
             }
             on_board = ipc.shm->passengers_on_board;
@@ -663,7 +750,7 @@ int main(int argc, char *argv[]) {
         if (ipc_sem_unlock(ipc.sem_id, SEM_SHM_MUTEX) == -1 &&
             errno != EIDRM && errno != EINVAL) {
             metro_warn("semop(unlock SEM_SHM_MUTEX)");
-            }
+        }
     }
 
     if (is_last_train && !signals_stop_requested()) {
