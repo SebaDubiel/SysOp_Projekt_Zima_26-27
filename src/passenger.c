@@ -2,6 +2,13 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+/**
+ * @file passenger.c
+ * @brief Współdzielony moduł logiki pasażera: losowanie i walidacja profilu
+ *        (kierunek, wiek, duet z opiekunem, rower, VIP, brak biletu) oraz
+ *        przebieg cyklu życia (kasa -> wybór wejścia -> wsiadanie -> przejście).
+ */
+
 #include "passenger.h"
 #include "boarding.h"
 #include "common.h"
@@ -14,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 
+/** Zwraca 1 z prawdopodobieństwem percent % przy użyciu rand_r(). */
 static int roll_percent(unsigned int *seed, int percent) {
     if (percent <= 0) {
         return 0;
@@ -24,6 +32,7 @@ static int roll_percent(unsigned int *seed, int percent) {
     return ((int)(rand_r(seed) % 100u) < percent) ? 1 : 0;
 }
 
+/** Zwraca 1 z prawdopodobieństwem permille promili przy użyciu rand_r(). */
 static int roll_permille(unsigned int *seed, int permille) {
     if (permille <= 0) {
         return 0;
@@ -34,6 +43,7 @@ static int roll_permille(unsigned int *seed, int permille) {
     return ((int)(rand_r(seed) % 1000u) < permille) ? 1 : 0;
 }
 
+/** Losuje liczbę całkowitą z domkniętego przedziału [min_val..max_val]. */
 static int rand_range(unsigned int *seed, int min_val, int max_val) {
     if (max_val <= min_val) {
         return min_val;
@@ -42,6 +52,7 @@ static int rand_range(unsigned int *seed, int min_val, int max_val) {
     return min_val + (int)(rand_r(seed) % span);
 }
 
+/** Zasypia na ms milisekund przez nanosleep() z wznawianiem po EINTR (chyba że stop). */
 static int sleep_ms_intr(int ms) {
     if (ms <= 0) {
         return 0;
@@ -64,6 +75,7 @@ static int sleep_ms_intr(int ms) {
     return 0;
 }
 
+/** Zwiększa licznik passengers_rejected w StationShm o seats (pod SEM_SHM_MUTEX). */
 static void count_rejected(const MetroIpc *ipc, int seats) {
     if (seats <= 0) {
         return;
@@ -77,6 +89,7 @@ static void count_rejected(const MetroIpc *ipc, int seats) {
     }
 }
 
+/** Ustawia domyślne opcje generatora pasażerów (wartości -1 dziedziczone z SimConfig). */
 void passenger_gen_options_defaults(PassengerGenOptions *opts) {
     if (opts == NULL) {
         return;
@@ -87,6 +100,7 @@ void passenger_gen_options_defaults(PassengerGenOptions *opts) {
     opts->no_ticket_percent = 0;
 }
 
+/** Zwraca tekstowy opis wyniku cyklu życia pasażera. */
 const char *passenger_result_str(PassengerResult res) {
     switch (res) {
         case PASSENGER_BOARDED:           return "WSIADL";
@@ -99,6 +113,7 @@ const char *passenger_result_str(PassengerResult res) {
     }
 }
 
+/** Sprawdza spójność pól profilu, m.in. seats_needed == (has_guardian ? 2 : 1). */
 int passenger_validate_profile(const PassengerProfile *profile) {
     if (profile == NULL) {
         return -1;
@@ -122,6 +137,14 @@ int passenger_validate_profile(const PassengerProfile *profile) {
     return 0;
 }
 
+/**
+ * Losuje atrybuty nowego pasażera zgodnie z SimConfig i opcjami testowymi opts:
+ * - dziecko <8 bez opiekuna (test -u): zawsze bez VIP i bez skip_ticket,
+ * - duet opiekun + dziecko <8: tylko gdy train_capacity_p >= 2 (seats_needed = 2),
+ * - rower: tylko gdy bike_capacity_r > 0,
+ * - skip_ticket (test -e): losowane wyłącznie dla pasażerów niebędących VIP
+ *   (pasażer VIP zawsze udaje się do kasy).
+ */
 void passenger_generate_profile(unsigned int *seed, const SimConfig *cfg,
                                 const PassengerGenOptions *opts,
                                 PassengerProfile *out) {
@@ -173,6 +196,11 @@ void passenger_generate_profile(unsigned int *seed, const SimConfig *cfg,
 }
 
 /**
+ * Czeka z krótkim snem z jitterem (100-159 ms) na skład przy peronie (TRAIN_BOARDING),
+ * który pasuje kierunkiem i ma wolne miejsce (P/R). Pasażer bez biletu (skip_ticket)
+ * podchodzi do dowolnego składu na peronie, aby wywołać kontrolowaną odmowę.
+ * Zapis last_reject_train/trips zapobiega ponawianiu żądania do tego samego kursu.
+ *
  * Zwraca:
  *   1 = skład gotowy do próby wejścia (*out_train_idx, *out_trips),
  *   0 = stacja zamknięta / koniec symulacji / brak aktywnych składów,
@@ -265,6 +293,21 @@ static int wait_for_eligible_train(const MetroIpc *ipc,
     return -1;
 }
 
+/**
+ * Realizuje pełny cykl życia pojedynczego pasażera (lub duetu opiekun + dziecko <8).
+ *
+ * Pseudokod:
+ *   jeśli !skip_ticket:
+ *       sprawdź simulation_running; wyślij żądanie do kasy (ticket_request_from_kasa)
+ *       jeśli odmowa -> zwróć PASSENGER_REJECTED_KASA (licznik odrzuceń aktualizuje kasa)
+ *   dopóki nie otrzymano SIGINT/SIGTERM:
+ *       wait_for_eligible_train() (0 lub -2 -> dolicz seats_needed do rejected i wyjdź)
+ *       wybierz najkrótsze wejście (boarding_choose_entrance: 0/1 bagaż, 2 rower)
+ *       wyślij BoardReqMsg i odbierz BoardRespMsg (boarding_request_train)
+ *       jeśli boarded == 1: przejdź przez próg (boarding_cross_entrance, 20-80 ms) i zwróć sukces
+ *       jeśli odmowa trwała (NO_TICKET / CLOSED / INVALID) -> zakończ (doliczył maszynista)
+ *       w przeciwnym razie (tymczasowa) -> zapamiętaj kurs i czekaj na kolejny skład
+ */
 PassengerResult passenger_run_lifecycle(const MetroIpc *ipc,
                                         MetroLogger *logger,
                                         const PassengerProfile *profile,

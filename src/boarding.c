@@ -2,6 +2,14 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+/**
+ * @file boarding.c
+ * @brief Współdzielona warstwa wsiadania: walidacja żądań, wybór najkrótszej
+ *        kolejki wejścia (0/1 bagaż, 2 rower), priorytetowy odbiór VIP z msg_board_id,
+ *        atomowa wysyłka BoardReqMsg (IPC_NOWAIT pod SEM_SHM_MUTEX) oraz przejście
+ *        przez próg chroniony semaforem wejścia z budzeniem maszynisty (SEM_TRAIN_DEPART).
+ */
+
 #include "boarding.h"
 #include "ipc.h"
 
@@ -9,6 +17,12 @@
 #include <stddef.h>
 #include <time.h>
 
+/**
+ * Aktualizuje liczniki kolejek wejściowych i oczekujących na peronie A/B/VIP
+ * o delta (+1 lub -1, z zabezpieczeniem przed zejściem poniżej 0).
+ * Uwaga: liczniki kolejek zliczają zgłoszenia (procesy/grupy), nie seats_needed.
+ * Wymaga trzymania SEM_SHM_MUTEX.
+ */
 static void update_wait_counters_locked(StationShm *shm,const BoardReqMsg *req, int delta) {
     int idx = req->entrance_idx;
     if (idx >= 0 && idx < METRO_NUM_ENTRANCES) {
@@ -50,6 +64,7 @@ static void update_wait_counters_locked(StationShm *shm,const BoardReqMsg *req, 
     }
 }
 
+/** Bezpiecznie aktualizuje liczniki oczekiwania pod blokadą SEM_SHM_MUTEX. */
 static int update_wait_counters(int sem_id, StationShm *shm, const BoardReqMsg *req, int delta) {
     if (ipc_sem_lock(sem_id, SEM_SHM_MUTEX) == -1) {
         return -1;
@@ -61,7 +76,7 @@ static int update_wait_counters(int sem_id, StationShm *shm, const BoardReqMsg *
     return 0;
 }
 
-
+/** Zwraca tekstową nazwę kodu wyniku wsiadania. */
 const char *boarding_reason_str(int reason) {
     switch (reason) {
         case BOARD_OK:
@@ -83,6 +98,7 @@ const char *boarding_reason_str(int reason) {
     }
 }
 
+/** Mapuje numer wejścia (0, 1, 2) na odpowiedni indeks semafora. */
 int boarding_entrance_sem_index(int entrance_idx) {
     switch (entrance_idx) {
         case METRO_ENTRANCE_BAG_1:
@@ -96,6 +112,10 @@ int boarding_entrance_sem_index(int entrance_idx) {
     }
 }
 
+/**
+ * Waliduje poprawność pól BoardReqMsg oraz regułę przypisania wejść:
+ * rower wyłącznie przez wejście nr 2 (METRO_ENTRANCE_BIKE), bagaż przez 0 lub 1.
+ */
 int boarding_validate_request(const BoardReqMsg *req) {
     if (req == NULL) {
         return -1;
@@ -128,6 +148,13 @@ int boarding_validate_request(const BoardReqMsg *req) {
     return 0;
 }
 
+/**
+ * Odbiera żądanie wsiadania z bezwzględnym priorytetem VIP (bez busy waiting).
+ * Dwustopniowy odbiór jest konieczny, ponieważ w System V msgrcv(-M) zwraca
+ * najniższy mtype <= M (STD=3 miałby wyższy priorytet niż VIP=4):
+ * 1) Nieblokująco (IPC_NOWAIT) sprawdza mtype == MSG_BOARD_REQ_VIP.
+ * 2) Przy ENOMSG blokująco czeka na dowolne żądanie (mtype <= MSG_BOARD_REQ_VIP).
+ */
 int boarding_recv_request_vip_first(int msg_id, BoardReqMsg *req) {
     if (msg_id < 0 || req == NULL) {
         errno = EINVAL;
@@ -150,6 +177,7 @@ int boarding_recv_request_vip_first(int msg_id, BoardReqMsg *req) {
     return (n >= 0) ? 0 : -1;
 }
 
+/** Odsyła odpowiedź BoardRespMsg adresowaną do konkretnego PID-u pasażera. */
 int boarding_send_response(int msg_id, pid_t passenger_pid, const BoardRespMsg *resp) {
     if (msg_id < 0 || passenger_pid <= 0 || resp == NULL) {
         errno = EINVAL;
@@ -161,6 +189,12 @@ int boarding_send_response(int msg_id, pid_t passenger_pid, const BoardRespMsg *
     return ipc_msg_send(msg_id, &out, BOARD_RESP_SIZE, 0, 1);
 }
 
+/**
+ * Wybiera wejście dla pasażera:
+ * - z rowerem -> zawsze wejście rowerowe (METRO_ENTRANCE_BIKE = 2),
+ * - bez roweru -> wejście bagażowe 0 lub 1 o mniejszym obciążeniu
+ *   (entrance_queue[i] + entrances_busy[i]) pod SEM_SHM_MUTEX.
+ */
 int boarding_choose_entrance(int sem_id, StationShm *shm, int has_bike, int *out_entrance_idx) {
     if (sem_id < 0 || shm == NULL || out_entrance_idx == NULL ||
         (has_bike != 0 && has_bike != 1)) {
@@ -190,6 +224,22 @@ int boarding_choose_entrance(int sem_id, StationShm *shm, int has_bike, int *out
     return 0;
 }
 
+/**
+ * Atomowo wysyła BoardReqMsg i oczekuje na odpowiedź BoardRespMsg dla własnego PID-u.
+ *
+ * Pseudokod (zamknięcie wyścigu z ostatnim kończącym się składem):
+ *   pętla:
+ *       lock(SEM_SHM_MUTEX)
+ *       jeśli trains_active <= 0:
+ *           passengers_rejected += seats_needed; unlock; zwróć BOARD_ERR_CLOSED
+ *       jeśli msgsnd(IPC_NOWAIT) == 0:
+ *           update_wait_counters_locked(+1); unlock; wyjdź z pętli
+ *       unlock(SEM_SHM_MUTEX)
+ *       jeśli errno == EAGAIN: odczekaj 10 ms (nanosleep) i ponów
+ *       w przeciwnym razie: zwróć -1 z zachowanym errno
+ *   msgrcv(odpowiedź dla METRO_MSG_RESP_OFFSET + passenger_pid)
+ *   update_wait_counters(-1) (również przy błędzie / EINTR)
+ */
 int boarding_request_train(int msg_id, int sem_id, StationShm *shm,
                            const BoardReqMsg *req, BoardRespMsg *resp) {
     if (msg_id < 0 || sem_id < 0 || shm == NULL || req == NULL || resp == NULL) {
@@ -264,6 +314,12 @@ int boarding_request_train(int msg_id, int sem_id, StationShm *shm,
     return 0;
 }
 
+/**
+ * Symuluje przejście przez jedno z 3 wejść (SEM_ENTRANCE_0..2, z SEM_UNDO):
+ * zajmuje semafor wejścia, śpi cross_ms (wznawiając po EINTR), zwalnia semafor,
+ * dekrementuje entrances_busy[entrance_idx], a gdy wejścia opustoszały podczas
+ * TRAIN_DEPARTING — budzi czekającego maszynistę przez SEM_TRAIN_DEPART.
+ */
 int boarding_cross_entrance(int sem_id, StationShm *shm, int entrance_idx, int cross_ms) {
     int sem_idx = boarding_entrance_sem_index(entrance_idx);
     if (sem_id < 0 || shm == NULL || sem_idx < 0 || cross_ms < 0) {

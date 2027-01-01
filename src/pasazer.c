@@ -2,6 +2,14 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+/**
+ * @file pasazer.c
+ * @brief Program dwutrybowy (bin/pasazer):
+ *        - domyślnie generator tworzący procesy pasażerów z limitem współbieżności
+ *          max_concurrent_proc (ChildList + SEM_STATION_CAPACITY),
+ *        - z flagą "--worker": pojedynczy proces pasażera (fork + execv samego siebie).
+ */
+
 #include "common.h"
 #include "ipc.h"
 #include "logger.h"
@@ -18,12 +26,14 @@
 #include <time.h>
 #include <unistd.h>
 
+/** Stałorozmiarowa lista PID-ów aktywnych procesów potomnych pasażerów. */
 typedef struct {
     pid_t pids[METRO_MAX_CONCURRENT];
     int capacity;
     int active;
 } ChildList;
 
+/** Inicjuje pustą listę potomków o efektywnej pojemności capacity. */
 static void child_list_init(ChildList *list, int capacity) {
     list->capacity = (capacity > METRO_MAX_CONCURRENT)
                          ? METRO_MAX_CONCURRENT : capacity;
@@ -33,6 +43,7 @@ static void child_list_init(ChildList *list, int capacity) {
     }
 }
 
+/** Zapisuje nowy PID potomka w pierwszym wolnym slocie listy. */
 static void child_list_add(ChildList *list, pid_t pid) {
     for (int i = 0; i < list->capacity; ++i) {
         if (list->pids[i] <= 0) {
@@ -43,6 +54,7 @@ static void child_list_add(ChildList *list, pid_t pid) {
     }
 }
 
+/** Usuwa podany PID z listy; zwraca 1 jeśli znaleziono, w przeciwnym razie 0. */
 static int child_list_remove(ChildList *list, pid_t pid) {
     for (int i = 0; i < list->capacity; ++i) {
         if (list->pids[i] == pid) {
@@ -56,9 +68,10 @@ static int child_list_remove(ChildList *list, pid_t pid) {
     return 0;
 }
 
+/** Wysyła SIGTERM do wszystkich aktywnych procesów pasażerów (ignoruje ESRCH). */
 static void terminate_children(const ChildList *list) {
     for (int i = 0; i < list->capacity; ++i) {
-        if (list->pids[i] > 0) {
+            if (list->pids[i] > 0) {
             errno = 0;
             if (kill(list->pids[i], SIGTERM) == -1 && errno != ESRCH) {
                 metro_warn("kill(SIGTERM pasazer)");
@@ -67,6 +80,7 @@ static void terminate_children(const ChildList *list) {
     }
 }
 
+/** Zwalnia jeden slot semafora SEM_STATION_CAPACITY po wyjściu procesu lub błędzie fork(). */
 static void release_capacity_slot(const MetroIpc *ipc) {
     if (ipc_sem_post(ipc->sem_id, SEM_STATION_CAPACITY) == -1 &&
         errno != EIDRM && errno != EINVAL) {
@@ -74,6 +88,11 @@ static void release_capacity_slot(const MetroIpc *ipc) {
     }
 }
 
+/**
+ * Obsługuje odebrany przez waitpid() proces potomny: usuwa PID z listy,
+ * zwalnia slot SEM_STATION_CAPACITY, zmniejsza active_passengers w SHM
+ * i loguje ewentualny niezerowy kod wyjścia lub nieoczekiwany sygnał.
+ */
 static void record_reaped_child(ChildList *list, pid_t pid, int status,
                                 const MetroIpc *ipc, MetroLogger *logger) {
     if (!child_list_remove(list, pid)) {
@@ -109,6 +128,7 @@ static void record_reaped_child(ChildList *list, pid_t pid, int status,
     }
 }
 
+/** Nieblokująco (WNOHANG) zbiera wszystkie już zakończone procesy pasażerów. */
 static void reap_nonblocking(ChildList *list, const MetroIpc *ipc,
                              MetroLogger *logger) {
     while (list->active > 0) {
@@ -128,6 +148,7 @@ static void reap_nonblocking(ChildList *list, const MetroIpc *ipc,
     }
 }
 
+/** Blokująco czeka na zakończenie jednego procesu potomnego (gdy osiągnięto limit C). */
 static void reap_one_blocking(ChildList *list, const MetroIpc *ipc,
                               MetroLogger *logger) {
     while (list->active > 0) {
@@ -151,6 +172,10 @@ static void reap_one_blocking(ChildList *list, const MetroIpc *ipc,
     }
 }
 
+/**
+ * Blokująco zbiera wszystkie pozostałe procesy pasażerów przy kończeniu generatora.
+ * Po otrzymaniu SIGINT/SIGTERM jednorazowo rozsyła SIGTERM do żywych potomków.
+ */
 static void reap_all_blocking(ChildList *list, const MetroIpc *ipc,
                               MetroLogger *logger, int stop_already_sent) {
     int stop_sent = stop_already_sent;
@@ -180,6 +205,10 @@ static void reap_all_blocking(ChildList *list, const MetroIpc *ipc,
     }
 }
 
+/**
+ * Losuje odstęp napływu kolejnego pasażera [spawn_min_ms..spawn_max_ms]
+ * i usypia generator przez nanosleep() z wznawianiem po EINTR (chyba że stop).
+ */
 static int sleep_spawn_delay(unsigned int *seed, const SimConfig *cfg) {
     int min_ms = (cfg->spawn_min_ms >= 0) ? cfg->spawn_min_ms : 0;
     int max_ms = (cfg->spawn_max_ms >= min_ms) ? cfg->spawn_max_ms : min_ms;
@@ -210,6 +239,11 @@ static int sleep_spawn_delay(unsigned int *seed, const SimConfig *cfg) {
     return 0;
 }
 
+/**
+ * Tworzy nowy proces pasażera przez fork() + execv() na tym samym pliku wykonywalnym
+ * z argumentami "--worker <dir> <age> <guardian> <bike> <vip> <skip_ticket>".
+ * Przed fork() opróżnia bufory stdio; przy błędzie execv() kończy przez _exit(127).
+ */
 static pid_t spawn_worker(const char *self_path, const PassengerProfile *p,
                           MetroLogger *logger) {
     char dir_s[8];
@@ -254,6 +288,7 @@ static pid_t spawn_worker(const char *self_path, const PassengerProfile *p,
     return pid;
 }
 
+/** Parsuje i waliduje argumenty trybu --worker, wyliczając seats_needed (1 lub 2). */
 static int parse_worker_args(int argc, char *argv[], PassengerProfile *out) {
     if (argc != 8) {
         metro_error_msg("Użycie wewnętrzne: %s --worker <dir> <age> <guardian> <bike> <vip> <skip_ticket>",
@@ -278,6 +313,7 @@ static int parse_worker_args(int argc, char *argv[], PassengerProfile *out) {
     return passenger_validate_profile(out);
 }
 
+/** Uruchamia pełny cykl życia pojedynczego pasażera w trybie --worker. */
 static int run_worker_mode(int argc, char *argv[]) {
     PassengerProfile profile;
     if (parse_worker_args(argc, argv, &profile) == -1) {
@@ -309,6 +345,7 @@ static int run_worker_mode(int argc, char *argv[]) {
     return (res == PASSENGER_ERROR) ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
+/** Wypisuje instrukcję użycia generatora pasażerów (w tym opcje testowe -e, -u, -v). */
 static void print_usage(const char *prog) {
     printf("Użycie: %s [opcje]\n", (prog != NULL) ? prog : "./bin/pasazer");
     printf("  -m <1..%d>   nadpisz liczbę generowanych pasażerów\n",
@@ -319,7 +356,7 @@ static void print_usage(const char *prog) {
     printf("  -h             wyświetla tę pomoc\n");
 }
 
-/** Zwraca: 0 = OK, 1 = pomoc (-h), -1 = błąd argumentów. */
+/** Parsuje argumenty generatora. Zwraca: 0 = OK, 1 = pomoc (-h), -1 = błąd argumentów. */
 static int parse_gen_args(int argc, char *argv[], PassengerGenOptions *opts) {
     passenger_gen_options_defaults(opts);
     opterr = 0;
@@ -376,6 +413,23 @@ static int parse_gen_args(int argc, char *argv[], PassengerGenOptions *opts) {
     return 0;
 }
 
+/**
+ * Punkt wejścia bin/pasazer. Przełącza na run_worker_mode() dla "--worker",
+ * w przeciwnym razie uruchamia pętlę generatora:
+ *
+ * Pseudokod generatora:
+ *   odczytaj SimConfig z StationShm (limit total, limit współbieżności max_conc)
+ *   dla i := 0..total-1 (dopóki nie otrzymano SIGINT/SIGTERM):
+ *       reap_nonblocking(); jeśli active >= max_conc -> reap_one_blocking()
+ *       sprawdź pod SEM_SHM_MUTEX, czy station_open && simulation_running
+ *       zajmij slot SEM_STATION_CAPACITY (blokująco, bez busy waiting)
+ *       wylosuj profil (kierunek, wiek, opiekun -> seats_needed, rower, VIP, bez biletu)
+ *       utwórz proces potomny spawn_worker() (fork + execv "--worker")
+ *       przy błędzie -> zwolnij slot i przerwij
+ *       dodaj PID do ChildList; zwiększ passengers_spawned += seats_needed i active_passengers
+ *       odczekaj losowy odstęp spawn_min_ms..spawn_max_ms
+ *   reap_all_blocking() (czeka na wszystkie uruchomione procesy potomne)
+ */
 int main(int argc, char *argv[]) {
     if (argc >= 2 && strcmp(argv[1], "--worker") == 0) {
         return run_worker_mode(argc, argv);
